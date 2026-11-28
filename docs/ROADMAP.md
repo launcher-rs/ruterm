@@ -91,7 +91,7 @@
   预留的"串口 / WebSocket"位置补齐）；建连层把 Telnet 的落标签流程抽成
   `install_stream_session`，四种无认证协议共用；`Resume::Tcp / Ws / Serial` 快照重连。
   tcp / ws 的字节泵有真实回显服务集成测试（建连 / 上行 / 断开 / 服务端关闭 / 超时
-  五条路径），串口无硬件只能手测。
+  五条路径），串口无硬件只能手测——手测步骤见 `docs/testing-protocols.md`。
   持久化沿用「不加列、用 settings 键」：串口 / WS 参数存 `HostConfig.extras`
   （降级模式随 sessions.json 落盘）+ 加密库 `settings.host_extras` 键
   （`HostExtrasPrefs`，同 protocols / jumps 先例，降级模式 id=0 不回填）。
