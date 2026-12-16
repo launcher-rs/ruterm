@@ -2899,6 +2899,8 @@ impl RuTermApp {
         let id = tab.id;
         let message = message.clone();
         let copy_message = message.clone();
+        // 供「查看排障文档」按钮按协议定位（Protocol 是 Copy 枚举）。
+        let protocol = desktop.protocol;
         v_flex()
             .size_full()
             .items_center()
@@ -2948,10 +2950,11 @@ impl RuTermApp {
                                     .ghost()
                                     .compact()
                                     .on_click(cx.listener(move |_, _, _, cx| {
-                                        if let Err(err) = super::docs_view::open_docs_window(
-                                            cx,
-                                            super::docs_view::TROUBLESHOOTING_DOC_INDEX,
-                                        ) {
+                                        // 按失败连接的协议定位到对应排障指南（RDP / VNC）。
+                                        let index = super::docs_view::troubleshooting_index(protocol);
+                                        if let Err(err) =
+                                            super::docs_view::open_docs_window(cx, index)
+                                        {
                                             eprintln!("打开排障文档失败: {err}");
                                         }
                                     })),

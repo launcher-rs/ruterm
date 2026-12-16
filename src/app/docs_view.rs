@@ -8,9 +8,14 @@ use anyhow::Result;
 use rgpui::prelude::*;
 use rgpui::{
     App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Render,
-    ScrollableElement, Subscription, Window, WindowBounds, WindowOptions, div, hsla, px, size,
+    ScrollableElement, SharedString, Subscription, Window, WindowBounds, WindowOptions, div, px,
+    size,
 };
 use rgpui_markdown::{Markdown, MarkdownSelectionState};
+
+use crate::tr;
+
+use super::Palette;
 
 /// 一篇内置文档：标题 + 编译期嵌入的 Markdown 源码。
 struct DocEntry {
@@ -19,11 +24,15 @@ struct DocEntry {
 }
 
 /// 所有内置文档，顺序即左侧 tab 顺序、也是「帮助 → 文档」子菜单顺序。
-/// 把排障指南放首位：失败卡片的「查看排障文档」按钮默认定位到这里。
+/// 两篇排障指南放最前：失败卡片的「查看排障文档」按钮按协议定位到对应一篇。
 const DOCS: &[DocEntry] = &[
     DocEntry {
-        title: "远程桌面连不上怎么办",
+        title: "RDP 连不上怎么办",
         source: include_str!("../../docs/rdp-troubleshooting.md"),
+    },
+    DocEntry {
+        title: "VNC 连不上怎么办",
+        source: include_str!("../../docs/vnc-troubleshooting.md"),
     },
     DocEntry {
         title: "Docker + xrdp 复现手册",
@@ -44,8 +53,8 @@ pub(super) struct DocsWindow {
     focus: FocusHandle,
     /// 观察选区实体变化，驱动重绘。
     _selection_subscription: Subscription,
-    /// 最近一次操作提示（如"已复制 N 个字符"）。
-    notice: Option<String>,
+    /// 最近一次操作提示（如"已复制 N 个字符"）。用 SharedString 以适配国际化。
+    notice: Option<SharedString>,
 }
 
 impl DocsWindow {
@@ -64,7 +73,7 @@ impl DocsWindow {
     /// 复制当前选区到系统剪贴板。
     fn copy(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.selection.read(cx).selected_text() else {
-            self.notice = Some("没有选中文本".to_string());
+            self.notice = Some(tr!(cx, "没有选中文本"));
             cx.notify();
             return;
         };
@@ -73,9 +82,9 @@ impl DocsWindow {
             .selection
             .update(cx, |state, cx| state.copy_to_clipboard(cx));
         self.notice = Some(if copied {
-            format!("已复制 {chars} 个字符")
+            tr!(cx, "已复制 {n} 个字符", n = chars)
         } else {
-            "复制失败".to_string()
+            tr!(cx, "复制失败")
         });
         cx.notify();
     }
@@ -93,12 +102,14 @@ impl Render for DocsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.selected;
         let doc = &DOCS[active];
+        let pal = Palette::from_theme(cx);
 
-        // tab 选中/未选中的配色，沿用 rutarget 的 hsla 风格，避免依赖不稳定的主题字段。
-        let tab_on = hsla(220. / 360., 0.75, 0.5, 1.);
-        let tab_off = hsla(0., 0., 0.92, 1.);
-        let tab_text_on = hsla(0., 0., 1., 1.);
-        let tab_text_off = hsla(0., 0., 0.3, 1.);
+        // tab 配色跟随明暗主题：选中用强调色，未选中用卡片底色，避免 rutarget 里写死
+        // 浅灰导致的亮色主题下看不清 / 暗色主题下刺眼。
+        let tab_on = pal.accent;
+        let tab_off = pal.card_bg;
+        let tab_text_on = pal.text;
+        let tab_text_off = pal.muted;
 
         // 左侧竖排 tab：每项是一整行按钮，选中项高亮。
         let mut tabs = div().w_full().flex().flex_col().gap(px(4.));
@@ -121,8 +132,8 @@ impl Render for DocsWindow {
         // 底部提示：已选中字符数 / 操作提示 / 快捷键说明。
         let status = match (&self.notice, self.selection.read(cx).selected_text()) {
             (Some(notice), _) => notice.clone(),
-            (None, Some(text)) => format!("已选中 {} 个字符", text.chars().count()),
-            (None, None) => "拖选正文，Ctrl+C 复制，Ctrl+A 全选".to_string(),
+            (None, Some(text)) => tr!(cx, "已选中 {n} 个字符", n = text.chars().count()),
+            (None, None) => tr!(cx, "拖选正文，Ctrl+C 复制，Ctrl+A 全选"),
         };
 
         let content = div()
@@ -150,9 +161,9 @@ impl Render for DocsWindow {
                     .px(px(24.))
                     .py(px(8.))
                     .border_t_1()
-                    .border_color(hsla(0., 0., 0.88, 1.))
+                    .border_color(pal.border)
                     .text_sm()
-                    .text_color(hsla(0., 0., 0.45, 1.))
+                    .text_color(pal.muted)
                     .child(status),
             );
 
@@ -202,8 +213,8 @@ impl Render for DocsWindow {
                             .px(px(12.))
                             .py(px(6.))
                             .text_sm()
-                            .text_color(hsla(0., 0., 0.45, 1.))
-                            .child("文档"),
+                            .text_color(pal.muted)
+                            .child(tr!(cx, "文档")),
                     )
                     .child(tabs),
             )
@@ -232,5 +243,25 @@ pub(super) fn doc_titles() -> impl Iterator<Item = &'static str> {
     DOCS.iter().map(|entry| entry.title)
 }
 
-/// 排障指南的索引（失败卡片按钮默认定位到这里）。首位文档即排障指南。
-pub(super) const TROUBLESHOOTING_DOC_INDEX: usize = 0;
+/// 按连接协议选排障文档：RDP 定位到第 0 篇，VNC 定位到第 1 篇。
+pub(super) fn troubleshooting_index(protocol: crate::desktop::Protocol) -> usize {
+    match protocol {
+        crate::desktop::Protocol::Rdp => 0,
+        crate::desktop::Protocol::Vnc => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn troubleshooting_index_matches_protocol() {
+        assert_eq!(troubleshooting_index(crate::desktop::Protocol::Rdp), 0);
+        assert_eq!(troubleshooting_index(crate::desktop::Protocol::Vnc), 1);
+        // 两篇排障文档都必须在列表范围内。
+        for i in [0, 1] {
+            assert!(i < DOCS.len());
+        }
+    }
+}
