@@ -410,8 +410,8 @@
 | 会话日志（终端输出落文件） | 已完成（设置 → 会话，默认关；下行字节原样落 `logs/`，上行按键不落盘） | — |
 | Rlogin（明文 513） | 无 | 不做：明文协议已近绝迹，Telnet 场景重合 |
 | FTP（明文 21） | 无（SFTP 覆盖） | 不做：明文传输，与安全定位冲突 |
-| Mosh（UDP 漫游） | 无 | 观望：需 mosh-server + SSP 协议栈，收益集中在弱网漫游，暂无场景 |
-| X11 server / XDMCP | 无 | 不做：在 Windows 上移植 X server 是另一个量级的工程，与「远程连接工具」定位不符（参照「非目标」） |
+| Mosh（UDP 漫游） | 无 | **不做**：许可硬冲突（本项目 Apache-2.0，可接入的 Rust Mosh 实现全是 GPL-3.0-or-later）+ 实现均 0.1.x 无审计 + 80% 工作量在终端 emulator 逐字节对齐。详见下方评估节 |
+| X11 server / XDMCP | 无（只转发，不内置） | 不做内置 server：在 Windows 上移植 X server 是另一个量级的工程；X11 **转发**已支持（连本机已有 server），见 `docs/ssh-x11-forwarding.md` |
 | Embedded servers（内置 sshd / sftpd 等守护进程） | 无 | 不做：客户端工具不该反向开服务端口 |
 | MobApt 包管理器 / Cygwin 环境 | N/A（用本机 shell，无内置 Unix 环境） | 不做 |
 | 终端语法高亮（无色终端渲染配色） | 无 | 不做：rgpui-term 无渲染钩子，且现代远端普遍自带 256 色 |
@@ -429,15 +429,23 @@
 | NoMachine | ✅ | ✅ | ★★★★★ | 无 | **不集成**：NX 闭源商业协议，无公开实现可接入 |
 | xrdp（RDP） | ✅ | 可 | ★★★★☆ | **已支持** | 已完成；本轮修复默认 xrdp 协商（`Nego/TlsOnly` 两档容错，均上游原生能力），见 `docs/docker-xrdp-repro.md` |
 | VNC | ✅ | 可 | ★★★☆☆ | **已支持** | 已完成（RFB 3.3/3.7/3.8，Raw/CopyRect/Hextile） |
-| SSH + X11 | ✅ | 可 | ★★☆☆☆ | SSH 已支持，X11 转发无 | **低优先级候选**：转发本身只是 SSH 的一个 channel（`x11-req`），但 Windows 端必须另装 VcXsrv / Xming 等 X server，否则窗口无处显示；与「内置 X server / XDMCP 不做」的边界不同（我们不内置，只转发到本机已有 server）。暂不排期 |
+| SSH + X11 | ✅ | 可 | ★★☆☆☆ | **已支持**（本轮新增） | SSH 主机表单勾「X11 转发」即可：`request_x11` + 反向 channel 桥接本机 X server（默认 `127.0.0.1:6000`，`RUTERM_X11_DISPLAY` 可改）。Windows 需自装 VcXsrv/Xming 并以 `-ac` 启动；不内置 X server 的非目标不变。见 `docs/ssh-x11-forwarding.md` |
 
 补充两个**不在用户清单、但同属连接方式**的候选：
 
-- **Mosh**（UDP 终端，抗抖动 / 漫游断线重连）：可抽象成主机记录，但要引入 `mosh-server` 部署 + SSP 协议栈，收益集中在弱网漫游。见下方候选待办。
+- **Mosh**（UDP 终端，抗抖动 / 漫游断线重连）：**调研后决定不做**——
+  1. **许可硬冲突**：RuTerm 为 Apache-2.0，而与官方 mosh-server wire-compatible 的 Rust 实现
+     （`mosh-network` / `mosh-rs` / `MoshCatty`）全部是 GPL-3.0-or-later，直接依赖会使本项目被迫 GPL 化；
+     子进程包装虽规避链接，但要捆绑 GPL 二进制且体验不可控。
+  2. **不成熟**：全部处于 0.1.x，无独立安全审计。
+  3. **工作量集中**：约 80% 在服务端/客户端终端 emulator 的逐字节对齐（否则画面永久漂移），
+     与本项目使用的 `rgpui-term` 不一致，需另起一套 emulator。
+  4. **无权威规格**：SSP 无 RFC，权威定义只有 2012 年论文 + 上游源码。
 - **SPICE**（虚拟机桌面，性能接近原生）：见 P2 条目，因许可与依赖受阻暂缓。
 
-> 已支持的两项继续做稳（协商容错、登录体验、分辨率 / 剪贴板），比堆叠新协议更有价值；
-> 不集成的两项属于「换个工具」而非「加个连接」，写在此处避免重复调研。
+> 已支持的 RDP / VNC 继续做稳（协商容错、登录体验、分辨率 / 剪贴板）；SSH X11 转发作为 SSH 的
+> 一项开关补齐，满足「偶尔远程跑一两个 GUI 程序」的场景。不集成的两项属于「换个工具」而非
+> 「加个连接」，Mosh 的结论写在此处避免重复调研。
 
 ## 非目标（明确不做）
 

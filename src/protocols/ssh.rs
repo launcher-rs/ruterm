@@ -250,6 +250,15 @@ pub struct ForwardedTcpip {
     pub originator_port: u32,
 }
 
+/// 服务端为 **X11 转发**反向打开的通道：会话任务把它接上本机 X server。
+///
+/// 与 `ForwardedTcpip` 同理，通道字节必须登记为旁路、不能灌进终端。
+pub struct ForwardedX11 {
+    pub channel: Channel<Msg>,
+    pub originator_address: String,
+    pub originator_port: u32,
+}
+
 /// russh 会话的事件处理器：实现 `client::Handler`。
 pub struct SshTerminalHandler {
     feed: crate::session::session_log::LoggingFeed,
@@ -271,6 +280,10 @@ pub struct SshTerminalHandler {
     osc7: Osc7Scan,
     /// 终端通道登记：非终端通道的字节不进终端（见 [`TerminalChannel`]）。
     terminal: TerminalChannel,
+    /// 是否请求了 X11 转发：未开启时拒绝服务端反向开来的 x11 通道，避免绕过用户意图。
+    x11_forward: bool,
+    /// X11 反向通道交给会话任务接本地 X server。
+    x11: mpsc::UnboundedSender<ForwardedX11>,
 }
 
 impl SshTerminalHandler {
@@ -287,6 +300,8 @@ impl SshTerminalHandler {
         zmodem: Option<ZmodemSink>,
         cwd: Option<mpsc::UnboundedSender<CwdHint>>,
         terminal: TerminalChannel,
+        x11_forward: bool,
+        x11: mpsc::UnboundedSender<ForwardedX11>,
     ) -> Self {
         Self {
             feed,
@@ -300,6 +315,8 @@ impl SshTerminalHandler {
             cwd,
             osc7: Osc7Scan::default(),
             terminal,
+            x11_forward,
+            x11,
         }
     }
 
@@ -471,6 +488,34 @@ impl client::Handler for SshTerminalHandler {
             channel,
             connected_address: connected_address.to_string(),
             connected_port,
+            originator_address: originator_address.to_string(),
+            originator_port,
+        });
+        Ok(())
+    }
+
+    /// X11 转发：远端 GUI 程序连接 `$DISPLAY` 时，服务端反向开一条 x11 通道。
+    ///
+    /// 只有用户显式开启了 X11 转发才接受；否则拒绝，避免远端进程在用户不知情时
+    /// 借 SSH 连接反打本机端口。接受后登记为旁路并交给会话任务接本地 X server。
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: Channel<Msg>,
+        originator_address: &str,
+        originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !self.x11_forward {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        reply.accept().await;
+        self.side.add(channel.id());
+        let _ = self.x11.send(ForwardedX11 {
+            channel,
             originator_address: originator_address.to_string(),
             originator_port,
         });

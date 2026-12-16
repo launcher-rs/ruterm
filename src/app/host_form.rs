@@ -75,6 +75,8 @@ pub(super) struct NewHostForm {
     pub(super) ws_path: Entity<InputState>,
     /// WebSocket 是否走 TLS（wss://）。
     pub(super) ws_tls: bool,
+    /// SSH 是否请求 X11 转发（仅 Ssh 协议有效）。
+    pub(super) x11_forward: bool,
     /// Some(id)＝编辑既有主机（保存时按该 id 原位替换）。
     /// 用 id 而非下标：表单开着时列表可能被后台整表替换，下标会指向别的行。
     pub(super) editing: Option<i64>,
@@ -221,6 +223,7 @@ impl RuTermApp {
             .unwrap_or_default();
         let saved_serial = saved_extras.serial.unwrap_or_default();
         let saved_ws = saved_extras.ws.unwrap_or_default();
+        let saved_ssh = saved_extras.ssh.unwrap_or_default();
         let form = NewHostForm {
             protocol,
             name: cx.new(|cx| {
@@ -315,6 +318,7 @@ impl RuTermApp {
                 }
             }),
             ws_tls: saved_ws.tls,
+            x11_forward: saved_ssh.x11_forward,
             editing: edit_id,
             machine_id: existing
                 .as_ref()
@@ -407,6 +411,9 @@ impl RuTermApp {
             ws: (protocol == ProtocolKind::Ws).then_some(WsParams {
                 path: ws_path_raw,
                 tls: form.ws_tls,
+            }),
+            ssh: (protocol == ProtocolKind::Ssh).then_some(crate::sessions::SshParams {
+                x11_forward: form.x11_forward,
             }),
         };
         let mut host = HostConfig {
@@ -1011,6 +1018,10 @@ impl RuTermApp {
                                         ))
                                         .child(ws_tls_row(cx, form, &pal)),
                                 )
+                            })
+                            // SSH 的 X11 转发开关（远端 GUI 窗口转发到本机）。
+                            .when(protocol == ProtocolKind::Ssh, |this| {
+                                this.child(x11_forward_row(cx, form, &pal))
                             })
                             // 桌面协议密码：已保存的密码一律不回填显示（与「修改参数」一致）。
                             // 这里输入的是「新密码」，留空保存＝沿用已保存的密码。
@@ -1763,6 +1774,34 @@ fn serial_params_block(cx: &Context<RuTermApp>, form: &NewHostForm) -> AnyElemen
 }
 
 /// WebSocket「加密（wss://）」开关行（勾选态直接用字符前缀，与桌面密码开关一致）。
+/// SSH 的 X11 转发开关：开启后服务端会把 GUI 程序的窗口转发到本机 X server。
+/// Windows 需用户自装 VcXsrv / Xming 并以 -ac 启动（RuTerm 不内置 X server）。
+fn x11_forward_row(cx: &Context<RuTermApp>, form: &NewHostForm, pal: &Palette) -> AnyElement {
+    let checked = form.x11_forward;
+    h_flex()
+        .id("x11-forward")
+        .gap_2()
+        .items_center()
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| {
+            if let Some(form) = this.new_host.as_mut() {
+                form.x11_forward = !form.x11_forward;
+                cx.notify();
+            }
+        }))
+        .child(
+            div()
+                .text_xs()
+                .text_color(if checked { pal.text } else { pal.muted })
+                .child(if checked {
+                    tr!(cx, "☑ X11 转发（需本机 X server）")
+                } else {
+                    tr!(cx, "☐ X11 转发（需本机 X server）")
+                }),
+        )
+        .into_any_element()
+}
+
 fn ws_tls_row(cx: &Context<RuTermApp>, form: &NewHostForm, pal: &Palette) -> AnyElement {
     let checked = form.ws_tls;
     h_flex()

@@ -165,6 +165,15 @@ pub struct WsParams {
     pub tls: bool,
 }
 
+/// SSH 会话参数（host/port/user 这些 TCP 字段表达不了的转发开关）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshParams {
+    /// 请求 X11 转发：服务端 sshd 需 `X11Forwarding yes`，本机需有 X server
+    /// （Windows 用 VcXsrv / Xming，macOS 用 XQuartz）。默认关闭。
+    #[serde(default)]
+    pub x11_forward: bool,
+}
+
 /// 每主机的协议附加参数。加密库 hosts 表结构固定，与 protocol / jump 一样
 /// 不进列，随 `settings.host_extras` 键（JSON：主机 id → 参数）持久化，
 /// 启动 / 开库后回填（`app::prefs::HostExtrasPrefs`）；降级模式存 settings.json。
@@ -176,6 +185,9 @@ pub struct HostExtras {
     /// WebSocket 参数（仅 Ws 协议有意义）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws: Option<WsParams>,
+    /// SSH 参数（仅 Ssh 协议有意义）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshParams>,
 }
 
 impl HostExtras {
@@ -193,12 +205,25 @@ impl HostExtras {
             } else {
                 None
             },
+            // 全默认的 SshParams（没开 X11）不写库，避免给普通 SSH 主机留垃圾键。
+            ssh: if protocol == ProtocolKind::Ssh {
+                self.ssh.clone().filter(|params| !params.is_empty())
+            } else {
+                None
+            },
         }
     }
 
     /// 是否没有任何参数（没有就不写键，settings 里不留空记录）。
     pub fn is_empty(&self) -> bool {
-        self.serial.is_none() && self.ws.is_none()
+        self.serial.is_none() && self.ws.is_none() && self.ssh.is_none()
+    }
+}
+
+impl SshParams {
+    /// 全部开关都关闭时不写库。
+    pub fn is_empty(&self) -> bool {
+        !self.x11_forward
     }
 }
 
@@ -823,6 +848,7 @@ mod tests {
                 path: "/ws".into(),
                 tls: true,
             }),
+            ssh: None,
         };
         // 改成 SSH 后串口参数不再有意义：relevant_to 只保留对应协议那份。
         assert_eq!(

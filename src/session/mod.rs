@@ -396,6 +396,22 @@ async fn run(
     let (cwd_hint_tx, cwd_hint_rx) = mpsc::unbounded_channel::<CwdHint>();
     // 远程转发的通道由 Handler 接住后递到这里：会话循环统一拨本机目标并搬运字节。
     let (forwarded_tx, mut forwarded_rx) = mpsc::unbounded_channel::<ForwardedTcpip>();
+    // X11 反向通道同理：Handler 接住后交给会话循环桥接到本机 X server。
+    let (x11_tx, mut x11_rx) = mpsc::unbounded_channel::<crate::protocols::ssh::ForwardedX11>();
+    // X11 转发的假 cookie：传给服务端写进远端 ~/.Xauthority，本机 X server 若以
+    // -ac / xhost + 放行则无需比对首包，透明转发即可。只有开启 X11 时才生成。
+    let x11_fake_cookie = if target.x11_forward {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).ok();
+        Some(
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        )
+    } else {
+        None
+    };
     // lrzsz 上传的接管点与原始上行通道：接管期间终端输出改投 ZMODEM 状态机，
     // 原始上行绕过终端 IO 直接写通道（`rz` 命令与协议帧都不能经过行编辑）。
     let zmodem_sink = crate::protocols::ssh::zmodem_sink();
@@ -485,6 +501,15 @@ async fn run(
                     jump_terminal.disable();
                     jump_terminal
                 },
+                // X11 转发只对最终目标生效；跳板机恒关闭（它只承载 SSH 字节流）。
+                is_target && x11_fake_cookie.is_some(),
+                if is_target {
+                    x11_tx.clone()
+                } else {
+                    // 跳板机的 x11 通道无处可去（也不会收到，因为开关关闭），
+                    // 给一条立刻丢弃的接收端即可。
+                    mpsc::unbounded_channel().0
+                },
             );
             let hop = if index == 0 {
                 String::new()
@@ -528,6 +553,29 @@ async fn run(
         // shell 通道打开即登记为终端通道：旁路通道（转发 / 跳板）「先说话」的
         // 字节不再可能灌进终端（direct-tcpip 登记 side 之前存在空窗）。
         terminal_channel.set(channel.id());
+        // X11 转发必须在 request_pty / shell 之前请求：服务端据此给会话注入
+        // DISPLAY 与 ~/.Xauthority。失败不致命（服务端可能禁用 X11Forwarding），
+        // 但要在终端里明确告知，避免用户以为转发生效了却连不上。
+        if let Some(cookie) = &x11_fake_cookie {
+            match channel
+                .request_x11(false, false, "MIT-MAGIC-COOKIE-1", cookie.clone(), 0)
+                .await
+            {
+                Ok(()) => {
+                    let _ = feed.feed(
+                        "\r\n[ruterm] 已请求 X11 转发（本机 X server 需允许连接）\r\n"
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                }
+                Err(error) => {
+                    let _ = feed.feed(
+                        format!("\r\n[ruterm] X11 转发请求失败（服务端可能未开启 X11Forwarding）：{error}\r\n")
+                            .into_bytes(),
+                    );
+                }
+            }
+        }
         // 声明 locale：vim 等按 locale 决定内部编码，POSIX 会退成 latin1，
         // 重绘时把多字节字符拆散穿插转义序列，任何 UTF-8 终端都显示成乱码。
         // 对齐 OpenSSH 的 `SendEnv LANG LC_*`：本地显式设置就透传；没有则默认
@@ -1012,6 +1060,39 @@ async fn run(
                         tokio::io::copy_bidirectional(&mut socket, &mut stream).await
                     {
                         log::debug!("远程转发连接结束：{error}");
+                    }
+                });
+            }
+            Some(x11) = x11_rx.recv() => {
+                // 远端 GUI 程序连过来，把这条 x11 通道透明桥接到本机 X server。
+                // 地址默认 127.0.0.1:6000（即 DISPLAY :0）；RUTERM_X11_DISPLAY
+                // 可写 `host:port` 或 `:N`（映射到 6000+N）。本机 X server 需以
+                // -ac / xhost + 放行：不解析/替换 X11 首包 cookie，纯字节搬运。
+                let addr = x11_display_addr();
+                log::debug!(
+                    "X11 转发 {}:{} → 本机 {addr}",
+                    x11.originator_address,
+                    x11.originator_port
+                );
+                let mut stream = x11.channel.into_stream();
+                tokio::spawn(async move {
+                    const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+                    let dial = TcpStream::connect(&addr);
+                    let mut socket = match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
+                        Ok(Ok(socket)) => socket,
+                        Ok(Err(error)) => {
+                            log::warn!("X11 转发无法连接本机 X server {addr}: {error}（Windows 请用 VcXsrv/Xming 并以 -ac 启动）");
+                            return;
+                        }
+                        Err(_) => {
+                            log::warn!("X11 转发连接本机 X server {addr} 超时");
+                            return;
+                        }
+                    };
+                    if let Err(error) =
+                        tokio::io::copy_bidirectional(&mut socket, &mut stream).await
+                    {
+                        log::debug!("X11 转发连接结束：{error}");
                     }
                 });
             }
@@ -1597,6 +1678,28 @@ fn ssh_locale_env() -> Vec<(&'static str, String)> {
     env
 }
 
+/// 本机 X server 的 TCP 地址（X11 转发的落地目标）。
+///
+/// 默认 `127.0.0.1:6000`（DISPLAY :0）。`RUTERM_X11_DISPLAY` 支持两种写法：
+/// `host:port`（含 IPv6 用 `[::1]:6000`）或 `:N`（映射 6000+N）。
+/// 不解析 Xauthority：本机 X server 需以 `-ac` / `xhost +` 放行。
+fn x11_display_addr() -> String {
+    parse_x11_display(std::env::var("RUTERM_X11_DISPLAY").ok().as_deref())
+}
+
+/// 纯解析：None / 空串 → 默认；`:N` → 6000+N；其余原样当 host:port。
+fn parse_x11_display(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return "127.0.0.1:6000".to_string();
+    };
+    if let Some(display) = raw.strip_prefix(':')
+        && let Ok(screen) = display.parse::<u16>()
+    {
+        return format!("127.0.0.1:{}", 6000 + screen);
+    }
+    raw.to_string()
+}
+
 /// 终端 → 远端：按键字节写通道，尺寸变化发 window_change；
 /// 另有原始字节通道给 lrzsz 上传直接写协议帧。
 ///
@@ -1911,7 +2014,7 @@ async fn authenticate_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{ForwardKind, ForwardRule, path_from_osc7};
+    use super::{ForwardKind, ForwardRule, parse_x11_display, path_from_osc7};
     use anyhow::Result;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1922,6 +2025,21 @@ mod tests {
             target_host: "127.0.0.1".to_string(),
             target_port: 80,
         }
+    }
+
+    #[test]
+    fn x11_display_parsing() {
+        assert_eq!(parse_x11_display(None), "127.0.0.1:6000");
+        assert_eq!(parse_x11_display(Some("  ")), "127.0.0.1:6000");
+        assert_eq!(parse_x11_display(Some(":0")), "127.0.0.1:6000");
+        assert_eq!(parse_x11_display(Some(":10")), "127.0.0.1:6010");
+        assert_eq!(
+            parse_x11_display(Some("192.168.1.5:6001")),
+            "192.168.1.5:6001"
+        );
+        assert_eq!(parse_x11_display(Some("[::1]:6000")), "[::1]:6000");
+        // 非数字显示号不猜，原样保留（交给连接层报错，比静默连错端口好）。
+        assert_eq!(parse_x11_display(Some(":abc")), ":abc");
     }
 
     #[test]

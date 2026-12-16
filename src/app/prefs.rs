@@ -1617,6 +1617,7 @@ mod tests {
                 ..Default::default()
             }),
             ws: None,
+            ssh: None,
         };
         assert!(prefs.set(6, serial.clone()));
         assert!(!prefs.set(6, serial.clone()));

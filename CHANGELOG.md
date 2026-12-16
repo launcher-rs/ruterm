@@ -10,6 +10,7 @@
 
 ### 新增
 
+- **SSH X11 转发**：SSH 主机表单新增「X11 转发」开关（默认关）。开启后连接时向服务端发 `x11-req`，远端图形程序的窗口经 SSH 加密通道转发到本机 X server（默认 `127.0.0.1:6000`，可用 `RUTERM_X11_DISPLAY` 覆盖为 `host:port` 或 `:N`）。跳板机节点不转发，只对最终目标生效。Windows 需自装 VcXsrv / Xming 并以 `-ac` 启动——RuTerm 只转发、不内置 X server。内置《SSH X11 转发指南》文档（帮助 → 文档）。
 - 远程桌面（RDP / VNC）连接失败时，卡片按错误类型直接给出**服务端修复建议**：连接被拒绝提示确认 3389 / 5900 监听、RC4 协商失败与 TLS 握手被重置提示 `sudo adduser xrdp ssl-cert && sudo systemctl restart xrdp`，命令可一键复制。没有高置信度匹配时只显示原始错误链，不用可能误导的建议淹没真实原因；配合「查看排障文档」按钮形成从快速修复到完整指南的闭环。
 - 新增三种连接方式（[issue #3](https://github.com/launcher-rs/ruterm/issues/3)，对齐 MobaXterm 的会话能力）：
   - **串口**：直连本地设备（`COM3` / `/dev/ttyUSB0`）当终端用，波特率 / 数据位 / 校验位 / 停止位 / 流控可选，默认 115200 8-N-1；打开即拉高 DTR / RTS，行为与 PuTTY / MobaXterm 一致。

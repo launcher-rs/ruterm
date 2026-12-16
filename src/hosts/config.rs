@@ -26,6 +26,10 @@ pub struct SshTarget {
     /// 每一跳只额外建立一条 `direct-tcpip` 通道，SSH 跑在通道之上：
     /// 跳板机本身不需要端口转发规则，但它的 sshd 必须允许 TCP 转发。
     pub jump: Option<Box<SshTarget>>,
+    /// 是否请求 X11 转发（只对最终目标生效，跳板机恒为 false）。
+    ///
+    /// 由 GUI 主机表单的 `extras.ssh.x11_forward` 传入；命令行快速连接默认关闭。
+    pub x11_forward: bool,
 }
 
 impl SshTarget {
@@ -146,6 +150,8 @@ impl SshTarget {
             key_data: None,
             passphrase: None,
             jump: None,
+            // 命令行快速连接不暴露 X11 开关，默认关闭。
+            x11_forward: false,
             password,
         }))
     }
@@ -175,6 +181,11 @@ impl SshTarget {
             password,
             passphrase: None,
             jump: None,
+            x11_forward: host
+                .extras
+                .ssh
+                .as_ref()
+                .is_some_and(|params| params.x11_forward),
         }
     }
 

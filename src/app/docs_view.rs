@@ -42,6 +42,10 @@ const DOCS: &[DocEntry] = &[
         title: "协议手测指南",
         source: include_str!("../../docs/testing-protocols.md"),
     },
+    DocEntry {
+        title: "SSH X11 转发指南",
+        source: include_str!("../../docs/ssh-x11-forwarding.md"),
+    },
 ];
 
 /// 文档窗口根视图。
