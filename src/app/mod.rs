@@ -163,6 +163,8 @@ pub(crate) struct RuTermApp {
     protocols: ProtocolPrefs,
     /// 主机 → 协议附加参数（串口参数 / WebSocket 参数），双层持久化。
     host_extras: HostExtrasPrefs,
+    /// 机器实体表 + 端点归属映射（machine id / host id → machine id），双层持久化。
+    machines: MachinePrefs,
     /// 分组新建 / 重命名弹窗（`renaming` 为 None 表示新建）。
     group_prompt: Option<GroupPrompt>,
     /// 删除二次确认（主机 id；浮层遮挡期间 attach_vault 仍可能整表替换列表，
@@ -379,7 +381,7 @@ impl RuTermApp {
         // 上次进程崩溃 / 断电遗留下的「打开远端文件」副本目录，此时清掉
         // （新进程不可能还有属于自己未删的副本目录）。
         files::cleanup_stale_open_copies();
-        let hosts = store.load();
+        let mut hosts = store.load();
         // 开库前先用旧 settings.json 里的状态栏偏好，库打开后再被库内值覆盖。
         let settings = store.load_settings();
         let status_bar = StatusBarPrefs::from_json(&settings.status_bar);
@@ -391,6 +393,13 @@ impl RuTermApp {
         let jumps = JumpPrefs::from_json(&settings.jumps);
         let protocols = ProtocolPrefs::from_json(&settings.protocols);
         let host_extras = HostExtrasPrefs::from_json(&settings.host_extras);
+        let mut machines = MachinePrefs::from_json(&settings.machines);
+        // 降级模式（无加密库）启动迁移：旧端点 machine_id=0，按地址聚合成机器。
+        // 加密库模式下 boot_vault 会用库内列表整表替换并在 attach_vault 里再迁移一次，
+        // 这里的旧 JSON 迁移结果届时会被覆盖，不会造成重复机器。
+        if machines.migrate(&mut hosts) > 0 {
+            store.save_machines(&machines.to_json());
+        }
         let macros = crate::macros::from_json(&settings.macros);
         let snippets = crate::snippets::from_json(&settings.snippets);
         let history = CommandHistory::from_json(&settings.history);
@@ -518,6 +527,7 @@ impl RuTermApp {
             jumps,
             protocols,
             host_extras,
+            machines,
             group_prompt: None,
             confirm_delete: None,
             confirm_trust: None,
@@ -640,9 +650,10 @@ impl RuTermApp {
         } else {
             format!("{}:{}", target.host, target.port)
         };
-        let host = HostConfig {
+        let mut host = HostConfig {
             protocol: ProtocolKind::Ssh,
             id: 0,
+            machine_id: 0,
             name,
             host: target.host.clone(),
             port: target.port,
@@ -658,8 +669,12 @@ impl RuTermApp {
             proxy_jump: None,
             extras: Default::default(),
         };
+        let machine_changed = self.machines.assign(&mut host);
         self.hosts.push(host.clone());
         self.persist_host(&host, cx);
+        if machine_changed {
+            self.persist_machines(cx);
+        }
         self.status = tr!(cx, "已把 {addr} 加入主机列表", addr = host.addr());
         cx.notify();
     }
@@ -871,8 +886,12 @@ impl RuTermApp {
                     return;
                 }
             };
-            if let Ok(Some(theme)) = vault.setting("theme").await {
-                let dark = theme != "light";
+            // 只认明确的 "light" / "dark"：历史库里可能残留空串或旧值，
+            // `theme != "light"` 会把它们误判成暗色，覆盖启动镜像里用户刚选的亮色。
+            if let Ok(Some(theme)) = vault.setting("theme").await
+                && matches!(theme.as_str(), "light" | "dark")
+            {
+                let dark = theme == "dark";
                 let _ = this.update(cx, |this, cx| {
                     this.store.save_theme_mirror(dark);
                     rgpui::theme::Theme::change(
@@ -1059,6 +1078,26 @@ impl RuTermApp {
                     cx.notify();
                 }
             });
+            // 机器实体与归属以库内为准：hosts 表没有 machine_id 列，库里读出的端点
+            // 一律是 0，需按 settings.machines 里的机器表迁移回填。开库前新增的端点
+            // 已在 attach_vault 里补发 id 并入列表，这里一并纳入迁移。
+            let stored_machines = vault
+                .setting("machines")
+                .await
+                .ok()
+                .flatten()
+                .map(|json| MachinePrefs::from_json(&json))
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                let mut prefs = stored_machines;
+                if prefs.migrate(&mut this.hosts) > 0 {
+                    this.persist_machines(cx);
+                }
+                if this.machines != prefs {
+                    this.machines = prefs;
+                    cx.notify();
+                }
+            });
             // 本机文件页偏好同样以库内为准：还没列过目录时才回填上次停留的目录，
             // 别把用户已经翻进去的目录覆盖掉。
             if let Ok(Some(json)) = vault.setting("local_files").await {
@@ -1211,6 +1250,7 @@ impl RuTermApp {
                     }
                 })
                 .unwrap_or_else(|| tr!(cx, "该主机").to_string());
+            let connections = self.machine_member_ids(id).len();
             return v_flex()
                 .id("delete-backdrop")
                 .absolute()
@@ -1246,6 +1286,15 @@ impl RuTermApp {
                             div()
                                 .text_xs()
                                 .text_color(pal.muted)
+                                .when(connections > 1, |this| {
+                                    this.child(
+                                        div().child(tr!(
+                                            cx,
+                                            "这台机器有 {count} 条连接（SSH / RDP 等），将一并删除。",
+                                            count = connections
+                                        )),
+                                    )
+                                })
                                 .child(tr!(cx, "若该主机已保存密码/口令，将一并从加密库中清除。")),
                         )
                         .child(

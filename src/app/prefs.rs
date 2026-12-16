@@ -8,7 +8,7 @@ use rgpui_term::TerminalThemeConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::remote::Metric;
-use crate::sessions::{HostConfig, HostExtras, ProtocolKind};
+use crate::sessions::{HostConfig, HostExtras, Machine, ProtocolKind, machine_key};
 
 use super::*;
 
@@ -727,6 +727,192 @@ impl JumpPrefs {
     }
 }
 
+/// 机器实体表 + 端点归属映射（见 [`Machine`]）。
+///
+/// 与 protocol / jump / extras 一样不进 hosts 表：toasty 加列要手工 ALTER 旧库
+/// （详见 `vault::HOST_KEYS_SETTING` 注释），改存 `settings` 表的 `machines` 键，
+/// 降级模式随 settings.json 落盘。老用户升级时该键缺失 → 空表 → 由 [`Self::migrate`]
+/// 把尚无归属的端点按地址聚合、分配机器并写回，全程零 DDL。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePrefs {
+    /// 全部机器实体，键是字符串形式的 machine id。
+    #[serde(default)]
+    pub(super) machines: BTreeMap<String, Machine>,
+    /// 端点 id → machine id 的归属映射（键是字符串形式的端点 id）。
+    #[serde(default)]
+    pub(super) links: BTreeMap<String, i64>,
+    /// 下一个待分配的 machine id。
+    #[serde(default)]
+    pub(super) next_id: i64,
+}
+
+impl MachinePrefs {
+    pub(super) fn machine_id_of(&self, host_id: i64) -> Option<i64> {
+        self.links.get(&host_id.to_string()).copied()
+    }
+
+    pub(super) fn get(&self, machine_id: i64) -> Option<&Machine> {
+        self.machines.get(&machine_id.to_string())
+    }
+
+    /// 取得（或新建）某地址对应的机器 id。地址按 machine_key 规范化。
+    /// 已有归属的端点由调用方先查 machine_id_of，这里只处理"新建 / 迁移"。
+    /// 新建机器时名字优先取端点展示名（`display_name`），留空才退回地址——
+    /// 否则机器名恒为地址，会把用户在表单里填的显示名盖掉。
+    fn ensure_by_address(&mut self, address: &str, display_name: &str) -> i64 {
+        let key = address.trim().to_ascii_lowercase();
+        if let Some(id) = self
+            .machines
+            .values()
+            .find(|machine| machine.address.trim().to_ascii_lowercase() == key)
+            .map(|machine| machine.id)
+        {
+            return id;
+        }
+        let id = self.allocate_id();
+        let name = if !display_name.trim().is_empty() {
+            display_name.trim().to_string()
+        } else if address.trim().is_empty() {
+            id.to_string()
+        } else {
+            address.trim().to_string()
+        };
+        self.machines.insert(
+            id.to_string(),
+            Machine {
+                id,
+                name,
+                address: address.to_string(),
+                favorite: false,
+            },
+        );
+        id
+    }
+
+    fn allocate_id(&mut self) -> i64 {
+        // 0 是「未归属」哨兵，机器 id 必须从 1 起，否则迁移后仍被当成未归属反复分配。
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        id
+    }
+
+    /// 把端点指到某台机器（新建有效 id 时调用）。
+    pub(super) fn link(&mut self, host_id: i64, machine_id: i64) {
+        self.links.insert(host_id.to_string(), machine_id);
+    }
+
+    /// 给刚保存的端点确定归属：若已指定有效 machine_id 则沿用（"为机器加协议"）；
+    /// 否则按地址找已有机器或新建一台。写回 host.machine_id 并建立归属映射。
+    /// 新建机器的名字取端点的展示名 / 地址。返回是否发生变化（据此决定是否回写）。
+    pub(super) fn assign(&mut self, host: &mut HostConfig) -> bool {
+        let old = host.machine_id;
+        let machine_id = if old != 0 && self.machines.contains_key(&old.to_string()) {
+            old
+        } else {
+            self.ensure_by_address(&machine_key(host), &host.name)
+        };
+        host.machine_id = machine_id;
+        let changed = old != machine_id || self.machine_id_of(host.id) != Some(machine_id);
+        self.link(host.id, machine_id);
+        changed
+    }
+
+    /// 一次性迁移：给尚无 machine_id（字段值为 0）或归属指向已不存在机器的端点，
+    /// 按地址聚合分配机器并回填到 `hosts` 的 machine_id。返回实际回填的端点数。
+    /// 已归属且机器存在的端点原样保留；幂等——再跑一次改动为 0。
+    pub(super) fn migrate(&mut self, hosts: &mut [HostConfig]) -> usize {
+        let mut changed = 0;
+        for host in hosts.iter_mut() {
+            let valid = host.machine_id != 0 && self.machines.contains_key(&host.machine_id.to_string());
+            if valid {
+                continue;
+            }
+            let machine_id = self.ensure_by_address(&machine_key(host), &host.name);
+            host.machine_id = machine_id;
+            self.link(host.id, machine_id);
+            changed += 1;
+        }
+        changed
+    }
+
+    /// 从端点列表重建归属（测试用：验证已有 machine_id 的端点能被完整重建）。
+    /// 端点已有 machine_id 时沿用其 id。
+    #[cfg(test)]
+    pub(super) fn from_hosts(hosts: &[HostConfig]) -> Self {
+        let mut prefs = Self::default();
+        for host in hosts {
+            if host.machine_id == 0 {
+                continue;
+            }
+            let id = host.machine_id.to_string();
+            if !prefs.machines.contains_key(&id) {
+                prefs.machines.insert(
+                    id.clone(),
+                    Machine {
+                        id: host.machine_id,
+                        name: host.name.clone(),
+                        address: host.host.clone(),
+                        favorite: host.favorite,
+                    },
+                );
+                prefs.next_id = prefs.next_id.max(host.machine_id + 1);
+            }
+            prefs.link(host.id, host.machine_id);
+        }
+        prefs
+    }
+
+    /// 删除端点时清掉归属；若该机器已无任何端点，顺带删掉机器实体。
+    pub(super) fn forget(&mut self, host_id: i64) {
+        let Some(machine_id) = self.links.remove(&host_id.to_string()) else {
+            return;
+        };
+        let still_used = self
+            .links
+            .values()
+            .any(|id| *id == machine_id);
+        if !still_used {
+            self.machines.remove(&machine_id.to_string());
+        }
+    }
+
+    /// 机器当前挂载的端点 id（升序）。
+    pub(super) fn members_of(&self, machine_id: i64) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .links
+            .iter()
+            .filter(|(_, id)| **id == machine_id)
+            .filter_map(|(host_id, _)| host_id.parse().ok())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// 更新机器展示名（编辑代表端点时同步机器名）。返回是否变化。
+    pub(super) fn rename(&mut self, machine_id: i64, name: &str) -> bool {
+        let Some(machine) = self.machines.get_mut(&machine_id.to_string()) else {
+            return false;
+        };
+        let name = name.trim();
+        if name.is_empty() || machine.name == name {
+            return false;
+        }
+        machine.name = name.to_string();
+        true
+    }
+
+    pub(super) fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub(super) fn from_json(text: &str) -> Self {
+        if text.is_empty() {
+            return Self::default();
+        }
+        serde_json::from_str(text).unwrap_or_default()
+    }
+}
+
 /// 主机 → 协议映射（host id → protocol）。
 ///
 /// 为什么不进 hosts 表：同 [`JumpPrefs`]，加密库的表由 toasty 建模，加列要手工
@@ -1194,13 +1380,31 @@ mod tests {
         AUTO_RECONNECT_MAX, CONNECT_TIMEOUT_DEFAULT, CONNECT_TIMEOUT_MAX, CONNECT_TIMEOUT_MIN,
         CUSTOM_ANSI_BASE, CUSTOM_BRIGHT_BASE, CUSTOM_DEFAULT_ANSI, CUSTOM_DEFAULT_BRIGHT,
         FONT_SIZE_MAX, FONT_SIZE_MIN, ForwardPrefs, HostExtrasPrefs, JumpPrefs, LINE_HEIGHT_MAX,
-        LINE_HEIGHT_MIN, LocalShellPrefs, ProtocolPrefs, SavedForward, SessionPrefs, SidebarPrefs,
+        LINE_HEIGHT_MIN, LocalShellPrefs, MachinePrefs, ProtocolPrefs, SavedForward, SessionPrefs, SidebarPrefs,
         SidebarSort, SortableHost, StatusBarPrefs, TERMINAL_THEME_DEFAULT, TerminalColors,
         TerminalPrefs, UpdatePrefs, auto_reconnect_delay, hex_to_hsla, normalize_hex,
     };
     use crate::remote::Metric;
     use crate::session::ForwardKind;
-    use crate::sessions::{HostExtras, ProtocolKind};
+    use crate::sessions::{AuthMethod, HostConfig, HostExtras, ProtocolKind};
+
+    fn endpoint(id: i64, machine_id: i64, host: &str, name: &str) -> HostConfig {
+        HostConfig {
+            protocol: ProtocolKind::Ssh,
+            id,
+            machine_id,
+            name: name.to_string(),
+            host: host.to_string(),
+            port: 22,
+            user: "root".to_string(),
+            auth: AuthMethod::Agent,
+            key_path: String::new(),
+            key_inline: false,
+            favorite: false,
+            proxy_jump: None,
+            extras: Default::default(),
+        }
+    }
 
     fn saved(name: &str, kind: ForwardKind, listen: u16) -> SavedForward {
         SavedForward {
@@ -1267,6 +1471,94 @@ mod tests {
             ForwardPrefs::from_json("{ not json"),
             ForwardPrefs::default()
         );
+    }
+
+    #[test]
+    fn machine_prefs_migrate_groups_by_address_and_is_idempotent() {
+        // 三条旧端点（machine_id=0）：SSH 用域名、RDP 用同机的 IP，另一台独立机器。
+        let mut hosts = vec![
+            endpoint(1, 0, "ubuntu.local", "Ubuntu"),
+            endpoint(2, 0, "10.0.0.5", "Ubuntu RDP"),
+            endpoint(3, 0, "server.example.com", "Server"),
+        ];
+        let mut prefs = MachinePrefs::default();
+        assert_eq!(prefs.migrate(&mut hosts), 3);
+        // ubuntu.local 与 10.0.0.5 地址不同 → 两台机器；相同地址的才合并。
+        let id1 = hosts[0].machine_id;
+        let id3 = hosts[2].machine_id;
+        assert_ne!(id1, id3);
+        // 再次迁移应无改动（幂等）。
+        assert_eq!(prefs.migrate(&mut hosts), 0);
+        assert_eq!(hosts[0].machine_id, id1);
+    }
+
+    #[test]
+    fn machine_prefs_merges_same_address_and_normalizes_case() {
+        let mut hosts = vec![
+            endpoint(1, 0, "Ubuntu.Local", "SSH"),
+            endpoint(2, 0, " ubuntu.local ", "RDP"),
+        ];
+        let mut prefs = MachinePrefs::default();
+        assert_eq!(prefs.migrate(&mut hosts), 2);
+        assert_eq!(hosts[0].machine_id, hosts[1].machine_id);
+        assert_eq!(prefs.members_of(hosts[0].machine_id), vec![1, 2]);
+    }
+
+    #[test]
+    fn machine_prefs_keeps_valid_links_and_repairs_dangling() {
+        // 端点 1 已归属存在的机器 7；端点 2 归属指向已不存在的机器，应被重新分配。
+        let mut prefs = MachinePrefs::default();
+        prefs.machines.insert(
+            "7".to_string(),
+            crate::sessions::Machine {
+                id: 7,
+                name: "Known".to_string(),
+                address: "known.host".to_string(),
+                favorite: false,
+            },
+        );
+        prefs.next_id = 8;
+        prefs.link(1, 7);
+        let mut hosts = vec![
+            endpoint(1, 7, "known.host", "Known"),
+            endpoint(2, 99, "new.host", "New"),
+        ];
+        assert_eq!(prefs.migrate(&mut hosts), 1);
+        assert_eq!(hosts[0].machine_id, 7);
+        assert_ne!(hosts[1].machine_id, 99);
+        assert_eq!(prefs.machine_id_of(1), Some(7));
+    }
+
+    #[test]
+    fn machine_prefs_forget_removes_empty_machine() {
+        let mut hosts = vec![
+            endpoint(1, 0, "box.local", "SSH"),
+            endpoint(2, 0, "box.local", "RDP"),
+        ];
+        let mut prefs = MachinePrefs::default();
+        prefs.migrate(&mut hosts);
+        let mid = hosts[0].machine_id;
+        prefs.forget(1);
+        assert_eq!(prefs.members_of(mid), vec![2]);
+        prefs.forget(2);
+        assert!(prefs.get(mid).is_none());
+    }
+
+    #[test]
+    fn machine_prefs_roundtrip_and_from_hosts() {
+        let hosts = vec![
+            endpoint(1, 5, "box.local", "SSH"),
+            endpoint(2, 5, "box.local", "RDP"),
+        ];
+        let prefs = MachinePrefs::from_hosts(&hosts);
+        assert_eq!(prefs.machine_id_of(1), Some(5));
+        assert_eq!(prefs.machine_id_of(2), Some(5));
+        assert_eq!(prefs.members_of(5), vec![1, 2]);
+        assert_eq!(prefs.next_id, 6);
+        let roundtrip = MachinePrefs::from_json(&prefs.to_json());
+        assert_eq!(roundtrip, prefs);
+        assert_eq!(MachinePrefs::from_json(""), MachinePrefs::default());
+        assert_eq!(MachinePrefs::from_json("{ bad"), MachinePrefs::default());
     }
 
     #[test]

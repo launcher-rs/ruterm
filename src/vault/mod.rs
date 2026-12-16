@@ -48,7 +48,12 @@ const KEYRING_ACCOUNT: &str = "vault-key";
 
 /// 内嵌私钥的存储位：settings 表里的一行 JSON（host_id → 字段加密的 PEM）。
 ///
-/// 不另开表：toasty 的建表语句不支持 `IF NOT EXISTS`，给已有库加表需要手工迁移；
+/// 为什么不另开表 / 不加列：加密库的 Host / Setting / KnownHost 三表由 toasty 建模，
+/// `push_schema()` 的 `CREATE TABLE` 不带 `IF NOT EXISTS`，对已有库既不会 ALTER 加列，
+/// 也不会补建之后新增的表（撞名即报错）。真要加列只能打开库后用原生 SQL 手工 ALTER，
+/// 但 toasty 的派生查询按模型字段 SELECT，老库缺列时任何查询都失败，时序与原子性难保证。
+/// 因此这类「附属数据」一律存 settings 键值表：表结构恒定，加一个 key 对老库零影响，
+/// 升级时读到缺失键按默认值处理即可，**不需要任何 DDL，老用户数据零改动**。
 /// 私钥本身按字段加密（与密码列同一套 AES-GCM），放在设置行里不降低保护强度。
 pub const HOST_KEYS_SETTING: &str = "host_keys";
 
@@ -80,6 +85,8 @@ mod schema {
             HostConfig {
                 protocol: ProtocolKind::Ssh,
                 id: self.id,
+                // machine_id 不进 hosts 表，启动后由 UI 从 settings.machines 回填。
+                machine_id: 0,
                 name: self.name.clone(),
                 host: self.host.clone(),
                 port: self.port.clamp(1, u16::MAX as i64) as u16,
@@ -1058,6 +1065,7 @@ async fn read_legacy_vault(
                     Ok(Value::Integer(v)) => v,
                     _ => 0,
                 },
+                machine_id: 0,
                 name: text_of(&row, 1),
                 host: text_of(&row, 2),
                 port: match row.get_value(3) {
@@ -1196,7 +1204,11 @@ pub async fn migrate_legacy(
         let imported = match std::fs::read_to_string(&settings_path) {
             Ok(text) => match serde_json::from_str::<crate::sessions::Settings>(&text) {
                 Ok(settings) => {
-                    vault.set_setting("theme", &settings.theme).await?;
+                    // 空 theme 不可写入：解锁后的回填逻辑用 `theme != "light"` 判明暗，
+                    // 空串会被判成暗色，覆盖 theme.txt 里用户刚选的亮色。空值视为未设置。
+                    if !settings.theme.is_empty() {
+                        vault.set_setting("theme", &settings.theme).await?;
+                    }
                     for (key, value) in [
                         ("status_bar", &settings.status_bar),
                         ("terminal", &settings.terminal),
@@ -1316,6 +1328,7 @@ mod tests {
         let host = HostConfig {
             protocol: ProtocolKind::Ssh,
             id: 3,
+            machine_id: 0,
             name: "测试机".into(),
             host: "example.com".into(),
             port: 2222,
@@ -1405,6 +1418,7 @@ mod tests {
         let host = HostConfig {
             protocol: ProtocolKind::Ssh,
             id: 7,
+            machine_id: 0,
             name: "搬迁机".into(),
             host: "10.0.0.7".into(),
             port: 22,
@@ -1534,6 +1548,7 @@ mod tests {
         let host = HostConfig {
             protocol: ProtocolKind::Ssh,
             id: 1,
+            machine_id: 0,
             name: "离线机".into(),
             host: "h.example".into(),
             port: 22,
@@ -1752,6 +1767,7 @@ mod tests {
         let host = HostConfig {
             protocol: ProtocolKind::Ssh,
             id: 5,
+            machine_id: 0,
             name: "密文机".into(),
             host: "5.example".into(),
             port: 22,
@@ -1809,6 +1825,7 @@ mod tests {
         let host = HostConfig {
             protocol: ProtocolKind::Ssh,
             id: 9,
+            machine_id: 0,
             name: "内嵌私钥机".into(),
             host: "9.example".into(),
             port: 22,

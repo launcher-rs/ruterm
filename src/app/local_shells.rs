@@ -281,7 +281,7 @@ impl RuTermApp {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(path) = paths.first()
             {
-                let value = path.to_string_lossy().into_owned();
+                let value = path.path().to_string_lossy().into_owned();
                 let _ = cx.with_window(entity_id, move |window, cx| {
                     input.update(cx, |state, cx| {
                         state.set_value(value, window, cx);

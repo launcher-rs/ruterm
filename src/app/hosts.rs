@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use crate::desktop::Protocol;
-use crate::sessions::{AuthMethod, HostConfig, ProtocolKind};
+use crate::sessions::{AuthMethod, HostConfig, MachineGroup, ProtocolKind};
 use crate::tr;
 use crate::{NewHost, NewLocalTerminal};
 
@@ -129,6 +129,7 @@ impl RuTermApp {
             let mut host = HostConfig {
                 protocol: ProtocolKind::Ssh,
                 id: 0,
+                machine_id: 0,
                 name: entry.alias,
                 host: entry.host_name,
                 port: entry.port,
@@ -143,8 +144,12 @@ impl RuTermApp {
             if self.vault.is_some() {
                 host.id = self.hosts.iter().map(|item| item.id).max().unwrap_or(0) + 1;
             }
+            let machine_changed = self.machines.assign(&mut host);
             self.hosts.push(host.clone());
             self.persist_host(&host, cx);
+            if machine_changed {
+                self.persist_machines(cx);
+            }
             imported += 1;
         }
         let mut status = format!("已从 {} 导入 {imported} 台主机", path.display());
@@ -187,11 +192,12 @@ impl RuTermApp {
                 sidebar,
             };
             let count = backup.hosts.len();
-            let shown_path = path.display().to_string();
+            let shown_path = path.path().display().to_string();
             let written = tokio::task::spawn_blocking(move || {
                 serde_json::to_vec_pretty(&backup)
                     .map_err(anyhow::Error::from)
-                    .and_then(|json| fs::write(&path, json).map_err(anyhow::Error::from))
+                    .and_then(|json| fs::write(path.path(), json).map_err(anyhow::Error::from))
+                    .and_then(|()| path.commit())
             })
             .await;
             if inline_keys > 0 {
@@ -304,6 +310,9 @@ impl RuTermApp {
                 continue;
             }
             host.id = if self.vault.is_some() { next_id } else { 0 };
+            // 源库里的 machine_id 在本地无意义（机器实体不随主机 JSON 迁移），
+            // 归零后由本地按地址重新分配，避免指向不存在的机器。
+            host.machine_id = 0;
             if self.vault.is_some() {
                 next_id += 1;
                 if source_id > 0 {
@@ -335,8 +344,12 @@ impl RuTermApp {
                     self.host_extras.set(host.id, relevant);
                 }
             }
+            let machine_changed = self.machines.assign(&mut host);
             self.hosts.push(host.clone());
             self.persist_host(&host, cx);
+            if machine_changed {
+                self.persist_machines(cx);
+            }
             imported += 1;
         }
         if self.vault.is_some() {
@@ -439,14 +452,15 @@ impl RuTermApp {
         cx.notify();
     }
 
-    /// 主机右键「重设 SSH 凭据…」：先二次确认，用户明确知道会清掉信任与密码。
+    /// 机器右键「重设 SSH 凭据…」：先二次确认，用户明确知道会清掉信任与密码。
+    /// 机器的代表端点可能是 RDP，所以从整台机器的端点里找 SSH 那条。
     pub(super) fn ask_reset_trust(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self
-            .hosts
-            .iter()
-            .any(|host| host.id == id && host.protocol == ProtocolKind::Ssh)
-        {
-            self.confirm_trust = Some(id);
+        let ids = self.machine_member_ids(id);
+        let ssh_id = self.hosts.iter().find(|host| {
+            ids.contains(&host.id) && host.protocol == ProtocolKind::Ssh
+        }).map(|host| host.id);
+        if let Some(ssh_id) = ssh_id {
+            self.confirm_trust = Some(ssh_id);
             cx.notify();
         }
     }
@@ -761,45 +775,67 @@ impl RuTermApp {
         cx.notify();
     }
 
-    /// 删除指定主机并持久化。凭 id 定位：列表可能在确认期间被后台整表替换。
+    /// 删除整台机器及其全部协议端点并持久化。凭 id 定位：列表可能在确认期间被后台整表替换。
     pub(super) fn delete_host(&mut self, id: i64, cx: &mut Context<Self>) {
-        let Some(index) = self.hosts.iter().position(|host| host.id == id) else {
+        let ids = self.machine_member_ids(id);
+        if ids.is_empty() {
             return;
-        };
-        let removed = self.hosts.remove(index);
-        let label = removed.name.clone();
-        self.inline_keys.remove(&removed.id);
+        }
+        let label = self
+            .hosts
+            .iter()
+            .find(|host| host.id == id)
+            .map(|host| host.name.clone())
+            .unwrap_or_default();
+        let removed: Vec<HostConfig> = self
+            .hosts
+            .iter()
+            .filter(|host| ids.contains(&host.id))
+            .cloned()
+            .collect();
+        self.hosts.retain(|host| !ids.contains(&host.id));
+        for host in &removed {
+            self.inline_keys.remove(&host.id);
+        }
         // 最近连接里也清掉死 id：所有使用点虽有过滤自愈，但脏数据会随
         // persist_recent_hosts 一路写回库，不如删的时候顺手清干净。
-        self.recent_hosts.retain(|recent| *recent != removed.id);
+        self.recent_hosts.retain(|recent| !ids.contains(recent));
         if let Some(vault) = self.vault.clone() {
-            let id = removed.id;
             cx.spawn(async move |_, _| {
-                if let Err(error) = vault.remove(id).await {
-                    log::warn!("凭据库删除失败: {error}");
+                for id in ids {
+                    if let Err(error) = vault.remove(id).await {
+                        log::warn!("凭据库删除失败: {error}");
+                    }
                 }
             })
             .detach();
         } else {
             self.store.save(&self.hosts);
         }
-        self.sidebar.forget(removed.id);
-        self.persist_sidebar(cx);
-        // 跳板机引用一并断掉：删的是跳板机时，原本经由它的主机改回直连。
-        if self.vault.is_some() {
-            let orphaned = self.jumps.forget(removed.id);
-            for host in &mut self.hosts {
-                if orphaned.contains(&host.id) {
-                    host.proxy_jump = None;
+        for host in &removed {
+            self.sidebar.forget(host.id);
+            // 跳板机引用一并断掉：删的是跳板机时，原本经由它的主机改回直连。
+            if self.vault.is_some() {
+                let orphaned = self.jumps.forget(host.id);
+                for candidate in &mut self.hosts {
+                    if orphaned.contains(&candidate.id) {
+                        candidate.proxy_jump = None;
+                    }
                 }
+                self.protocols.forget(host.id);
+                self.host_extras.forget(host.id);
             }
+            // 清掉端点归属；机器已无端点时机器实体一起移除。
+            self.machines.forget(host.id);
+        }
+        self.persist_sidebar(cx);
+        self.persist_machines(cx);
+        if self.vault.is_some() {
             self.persist_jumps(cx);
-            self.protocols.forget(removed.id);
             self.persist_protocols(cx);
-            self.host_extras.forget(removed.id);
             self.persist_host_extras(cx);
         }
-        self.status = tr!(cx, "已删除主机 {label}", label = label);
+        self.status = tr!(cx, "已删除主机 {label}（含该机器全部连接）", label = label);
         cx.notify();
     }
 
@@ -887,27 +923,40 @@ impl RuTermApp {
         self.persist_sidebar(cx);
     }
 
-    /// 把主机移入分组（`None` = 未分组）。
+    /// 把整台机器移入分组（`None` = 未分组）。同一地址的 SSH / RDP / VNC 一起移动，
+    /// 保证它们留在同一个桶里、只显示一行。
     pub(super) fn move_host(
         &mut self,
         id: i64,
         group: Option<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        if !self.hosts.iter().any(|host| host.id == id) {
+        let ids = self.machine_member_ids(id);
+        if ids.is_empty() {
             return;
         }
-        self.sidebar.assign_to(id, group.as_deref());
+        for member in ids {
+            self.sidebar.assign_to(member, group.as_deref());
+        }
         cx.notify();
         self.persist_sidebar(cx);
     }
 
     /// 组内手动排序：收藏 / 非收藏各自成桶（收藏恒在桶上方，菜单只挪同桶邻居）。
+    /// 列表按机器展示，所以排序的单位是"机器"——只挪代表端点，同机其它协议端点不动。
     pub(super) fn reorder_host(&mut self, id: i64, action: ReorderAction, cx: &mut Context<Self>) {
-        let Some(host) = self.hosts.iter().find(|host| host.id == id) else {
+        let indices: Vec<usize> = (0..self.hosts.len()).collect();
+        let groups = self.machine_groups_by_id(&indices);
+        let Some(target) = groups
+            .iter()
+            .find(|group| group.members.iter().any(|&i| self.hosts[i].id == id))
+        else {
             return;
         };
-        let (id, favorite) = (host.id, host.favorite);
+        let (id, favorite) = (
+            self.hosts[target.primary].id,
+            self.hosts[target.primary].favorite,
+        );
         let group = self
             .sidebar
             .group_of(id)
@@ -915,19 +964,24 @@ impl RuTermApp {
             .unwrap_or_else(|| UNGROUPED.to_string());
         let alive: Vec<i64> = self.hosts.iter().map(|host| host.id).collect();
         self.sidebar.sync_order(&alive);
-        // 同组同桶的主机按当前展示顺序（手动序 → 插入序）排好。
-        let mut peers: Vec<i64> = self
-            .hosts
+        // 同组同桶的机器按代表端点的当前展示顺序（手动序 → 插入序）排好。
+        let mut peers: Vec<i64> = groups
             .iter()
-            .filter(|candidate| candidate.favorite == favorite)
-            .filter(|candidate| {
-                self.sidebar
-                    .group_of(candidate.id)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| UNGROUPED.to_string())
-                    == group
+            .map(|group| self.hosts[group.primary].id)
+            .filter(|&peer_id| {
+                self.hosts
+                    .iter()
+                    .find(|host| host.id == peer_id)
+                    .is_some_and(|host| {
+                        host.favorite == favorite
+                            && self
+                                .sidebar
+                                .group_of(host.id)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| UNGROUPED.to_string())
+                                == group
+                    })
             })
-            .map(|candidate| candidate.id)
             .collect();
         peers.sort_by_key(|&peer| self.sidebar.rank_of(peer));
         let Some(position) = peers.iter().position(|&peer| peer == id) else {
@@ -965,14 +1019,71 @@ impl RuTermApp {
         cx.notify();
     }
 
-    /// 切换指定主机的收藏状态并持久化。
-    pub(super) fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
-        if let Some(host) = self.hosts.iter_mut().find(|host| host.id == id) {
-            host.favorite = !host.favorite;
-            let host = host.clone();
-            self.persist_host(&host, cx);
-            cx.notify();
+    /// 一台机器在列表里的分组视图，按 machine_id 显式归属聚合（一等公民）。
+    /// machine_id=0 或指向已不存在机器的端点，退回按地址临时聚合，保证旧数据 /
+    /// 开库前新增项也能成行。primary 取组内下标最小者（最早保存的端点）。
+    fn machine_groups_by_id(&self, indices: &[usize]) -> Vec<MachineGroup> {
+        let mut groups: Vec<MachineGroup> = Vec::new();
+        for &index in indices {
+            let Some(host) = self.hosts.get(index) else {
+                continue;
+            };
+            let machine_id = host.machine_id;
+            let key = if machine_id != 0 && self.machines.get(machine_id).is_some() {
+                format!("mid:{machine_id}")
+            } else {
+                format!("addr:{}", crate::sessions::machine_key(host))
+            };
+            if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+                group.members.push(index);
+            } else {
+                groups.push(MachineGroup {
+                    key,
+                    primary: index,
+                    members: vec![index],
+                });
+            }
         }
+        groups
+    }
+
+    /// 找出 id 所属机器的全部端点 id。优先按 machine_id 显式归属；未归属的旧端点
+    /// 退回按地址聚合。收藏 / 分组 / 删除这类"机器级"操作一律作用于整组。
+    pub(super) fn machine_member_ids(&self, id: i64) -> Vec<i64> {
+        let Some(host) = self.hosts.iter().find(|host| host.id == id) else {
+            return Vec::new();
+        };
+        if host.machine_id != 0 && self.machines.get(host.machine_id).is_some() {
+            return self.machines.members_of(host.machine_id);
+        }
+        let key = crate::sessions::machine_key(host);
+        self.hosts
+            .iter()
+            .filter(|candidate| crate::sessions::machine_key(candidate) == key)
+            .map(|host| host.id)
+            .collect()
+    }
+
+    /// 切换收藏：作用于整台机器（同一地址的全部端点），保持一致。
+    pub(super) fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
+        let ids = self.machine_member_ids(id);
+        let Some(first) = self.hosts.iter().find(|host| host.id == id) else {
+            return;
+        };
+        let favorite = !first.favorite;
+        let changed: Vec<HostConfig> = self
+            .hosts
+            .iter_mut()
+            .filter(|host| ids.contains(&host.id))
+            .map(|host| {
+                host.favorite = favorite;
+                host.clone()
+            })
+            .collect();
+        for host in changed {
+            self.persist_host(&host, cx);
+        }
+        cx.notify();
     }
 
     /// 主机行图标：Telnet / WS 用地球标（同为网络文本协议），裸 TCP 用网络标，
@@ -1000,6 +1111,27 @@ impl RuTermApp {
             crate::protocols::protocol_spec(host.protocol).subtitle_prefix,
             host.addr()
         )
+    }
+
+    /// 机器在列表里的标题：优先代表端点自己在表单里填的展示名，其次机器实体名，
+    /// 都没有才退回地址。端点名优先是关键——机器实体名在旧数据里常被写成地址，
+    /// 若优先取它会把用户填的显示名盖掉（表现为「显示名称没作用」）。
+    fn machine_title(&self, primary: &HostConfig) -> String {
+        let name = if !primary.name.trim().is_empty() {
+            primary.name.clone()
+        } else {
+            (primary.machine_id != 0)
+                .then(|| self.machines.get(primary.machine_id))
+                .flatten()
+                .map(|machine| machine.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_default()
+        };
+        if name.trim().is_empty() {
+            primary.addr()
+        } else {
+            name
+        }
     }
 
     /// 列表里显示的主机名：没填展示名时退回 user@host:port。
@@ -1093,7 +1225,7 @@ impl RuTermApp {
                     .child(count.to_string()),
             )
         })
-        .context_menu(move |menu, _, cx| {
+        .context_menu(move |menu, window, cx| {
             Self::context_menu(
                 MenuTarget::Group(menu_name.clone()),
                 groups.clone(),
@@ -1101,23 +1233,35 @@ impl RuTermApp {
                 sort,
                 entity.clone(),
                 menu,
+                window,
                 cx,
             )
         })
         .into_any_element()
     }
 
-    /// 一台主机：认证方式图标 + 展示名 + user@host:port + ★。
+    /// 机器副标题：`user@host`（串口直接是设备路径）。同一机器下各协议端口不同，
+    /// 所以这里不写端口，端口信息交给右侧的协议 chip。
+    pub(super) fn machine_subtitle(host: &HostConfig) -> String {
+        if host.user.trim().is_empty() {
+            host.host.clone()
+        } else {
+            format!("{}@{}", host.user, host.host)
+        }
+    }
+
+    /// 一行机器：代表端点的图标 + 展示名 + 地址 + 每个协议一个可点击 chip + ★。
+    /// 同一地址上的 SSH / RDP / VNC 合成一行；双击行连代表端点，单击 chip 连对应协议。
     pub(super) fn render_host_row(
         &self,
-        index: usize,
+        group: &MachineGroup,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let host = &self.hosts[index];
+        let primary = &self.hosts[group.primary];
         // 闭包的生命周期可能横跨后台 attach_vault 的整表替换，一律凭 id
         // 定位，动作时再解析成当前下标。
-        let id = host.id;
+        let id = primary.id;
         let entity = cx.entity();
         let groups: Vec<SharedString> = self
             .sidebar
@@ -1126,21 +1270,59 @@ impl RuTermApp {
             .collect();
         let current = self
             .sidebar
-            .group_of(host.id)
+            .group_of(primary.id)
             .map(|name| SharedString::from(name.to_string()));
-        let fav_glyph: &'static str = if host.favorite { "★" } else { "☆" };
+        let fav_glyph: &'static str = if primary.favorite { "★" } else { "☆" };
         // 没填展示名时标题直接用地址，避免整行只剩一行灰字。
-        let title = Self::host_title(host);
+        let title = self.machine_title(primary);
         let sort = self.sidebar.sort;
+
+        // 同一协议出现多次（同机不同端口 / 用户）时，chip 上补地址用于区分。
+        let mut protocol_counts: HashMap<ProtocolKind, usize> = HashMap::new();
+        for &index in &group.members {
+            *protocol_counts.entry(self.hosts[index].protocol).or_insert(0) += 1;
+        }
+        let mut chips = h_flex().flex_shrink_0().gap_1();
+        for &index in &group.members {
+            let member = &self.hosts[index];
+            let member_id = member.id;
+            let spec = crate::protocols::protocol_spec(member.protocol);
+            let label = if protocol_counts.get(&member.protocol).copied().unwrap_or(0) > 1 {
+                format!("{} {}", spec.label, member.addr())
+            } else {
+                spec.label.to_string()
+            };
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("machine-chip-{member_id}")))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .px_1()
+                    .rounded(px(3.0))
+                    .bg(pal.segment_bg)
+                    .text_color(pal.link)
+                    .child(label)
+                    .cursor_pointer()
+                    // chip 自成一个点击区：按下时截断冒泡，避免触发整行的双击连接。
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.click_host(member_id, window, cx);
+                    })),
+            );
+        }
+
         Self::row_base(SharedString::from(format!("host-row-{id}")), pal, px(22.0))
             // 双击才连接：手快点两下不会误开两条会话。
             .on_double_click(cx.listener(move |this, _, window, cx| {
                 this.click_host(id, window, cx);
             }))
             .child(
-                Icon::new(Self::host_icon(host))
+                Icon::new(Self::host_icon(primary))
                     .small()
-                    .text_color(if host.favorite { pal.accent } else { pal.muted }),
+                    .text_color(if primary.favorite { pal.accent } else { pal.muted }),
             )
             .child(
                 div()
@@ -1158,16 +1340,17 @@ impl RuTermApp {
                             .text_ellipsis()
                             .text_xs()
                             .text_color(pal.muted)
-                            .child(Self::host_subtitle(host)),
+                            .child(Self::machine_subtitle(primary)),
                     ),
             )
+            .when(group.members.len() > 1, |row| row.child(chips))
             .child(
                 div()
                     .id(SharedString::from(format!("host-fav-{id}")))
                     .flex_shrink_0()
                     .text_sm()
                     .px_1()
-                    .text_color(if host.favorite { pal.accent } else { pal.muted })
+                    .text_color(if primary.favorite { pal.accent } else { pal.muted })
                     .child(fav_glyph)
                     .cursor_pointer()
                     .on_mouse_down(
@@ -1176,7 +1359,7 @@ impl RuTermApp {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_favorite(id, cx))),
             )
-            .context_menu(move |menu, _, cx| {
+            .context_menu(move |menu, window, cx| {
                 Self::context_menu(
                     MenuTarget::HostId(id),
                     groups.clone(),
@@ -1184,6 +1367,7 @@ impl RuTermApp {
                     sort,
                     entity.clone(),
                     menu,
+                    window,
                     cx,
                 )
             })
@@ -1207,14 +1391,21 @@ impl RuTermApp {
             })
             .map(|(index, _)| index)
             .collect();
-        // 收藏主机置顶；同桶内按侧边栏当前选择的排序方式（手动 / 名称 / 最近连接）。
-        let mut rows: Vec<(usize, String)> = matched
+        // 多个协议端点（SSH / RDP / VNC…）按 machine_id 显式归属合成一台机器，
+        // 列表按机器显示；未归属的旧端点退回按地址临时聚合。
+        let machines = self.machine_groups_by_id(&matched);
+        // 收藏机器置顶；同桶内按侧边栏当前选择的排序方式（手动 / 名称 / 最近连接）。
+        // 排序依据取代表端点：它的 id / 标题 / 收藏态代表整台机器。
+        let mut rows: Vec<(MachineGroup, String)> = machines
             .into_iter()
-            .map(|index| (index, Self::host_title(&self.hosts[index])))
+            .map(|group| {
+                let title = self.machine_title(&self.hosts[group.primary]);
+                (group, title)
+            })
             .collect();
-        rows.sort_by(|(a_index, a_title), (b_index, b_title)| {
-            let a = &self.hosts[*a_index];
-            let b = &self.hosts[*b_index];
+        rows.sort_by(|(a_group, a_title), (b_group, b_title)| {
+            let a = &self.hosts[a_group.primary];
+            let b = &self.hosts[b_group.primary];
             self.sidebar.compare_hosts(
                 SortableHost {
                     id: a.id,
@@ -1230,24 +1421,24 @@ impl RuTermApp {
             )
         });
         // 分桶：先按偏好里的组顺序建桶，末尾恒有「未分组」。
-        let mut buckets: Vec<(String, Vec<usize>)> = self
+        let mut buckets: Vec<(String, Vec<MachineGroup>)> = self
             .sidebar
             .names()
             .map(|name| (name.to_string(), Vec::new()))
             .chain(std::iter::once((UNGROUPED.to_string(), Vec::new())))
             .collect();
-        for (index, _) in rows {
+        for (group_row, _) in rows {
             let group = self
                 .sidebar
-                .group_of(self.hosts[index].id)
+                .group_of(self.hosts[group_row.primary].id)
                 .unwrap_or(UNGROUPED)
                 .to_string();
             match buckets.iter_mut().find(|(name, _)| *name == group) {
-                Some((_, rows)) => rows.push(index),
+                Some((_, rows)) => rows.push(group_row),
                 // 归属指向一个已被删掉的组：退回未分组（group_of 已过滤，这里兜底）。
                 None => {
                     if let Some((_, rows)) = buckets.last_mut() {
-                        rows.push(index);
+                        rows.push(group_row);
                     }
                 }
             }
@@ -1269,7 +1460,7 @@ impl RuTermApp {
                 .w_full()
                 .min_h(px(80.0))
                 .flex_1()
-                .context_menu(move |menu, _, cx| {
+                .context_menu(move |menu, window, cx| {
                     Self::context_menu(
                         MenuTarget::Blank,
                         groups.clone(),
@@ -1277,6 +1468,7 @@ impl RuTermApp {
                         sort,
                         entity.clone(),
                         menu,
+                        window,
                         cx,
                     )
                 })
@@ -1299,7 +1491,7 @@ impl RuTermApp {
             }
             list = list.children(
                 rows.iter()
-                    .map(|&index| self.render_host_row(index, &pal, cx)),
+                    .map(|group| self.render_host_row(group, &pal, cx)),
             );
         }
         // 树顶已有本机 shell 列表，首启动不再塞"暂无主机"那行大字（空着比提示好看）；

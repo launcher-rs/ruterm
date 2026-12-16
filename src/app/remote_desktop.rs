@@ -72,6 +72,9 @@ pub(super) struct DesktopTab {
     pub(super) direct: bool,
     /// 本次连接参数的缓存键（`user@host:port`），成功后密码按它留在内存里。
     pub(super) cache_key: Option<String>,
+    /// 用户主动点了工具条「断开」：会话结束时据此干净关标签，而不是弹失败卡片。
+    /// 协议层的 `Event::Closed` 不区分主动/异常断开，只能由 UI 侧记这个意图。
+    pub(super) closing_by_user: bool,
     /// 保存到哪个分组；None＝未分组。打开已保存主机时回填原归属。
     pub(super) group: Option<SharedString>,
     /// 远程桌面密码：标签关闭即从内存丢弃；保存主机或连接成功时加密写入凭据库。
@@ -328,6 +331,7 @@ impl RuTermApp {
             saved_host,
             direct: auto_connect,
             cache_key: None,
+            closing_by_user: false,
             group,
             password: String::new(),
             username: prefilled_username,
@@ -847,6 +851,7 @@ impl RuTermApp {
             None => HostConfig {
                 protocol,
                 id: 0,
+                machine_id: 0,
                 name: String::new(),
                 host: address,
                 port,
@@ -870,16 +875,25 @@ impl RuTermApp {
             .unwrap_or_default();
         match existing {
             Some(index) => {
+                let machine_changed = self.machines.assign(&mut host);
+                let renamed = self.machines.rename(host.machine_id, &host.name);
                 self.hosts[index] = host.clone();
                 self.persist_host(&host, cx);
+                if machine_changed || renamed {
+                    self.persist_machines(cx);
+                }
                 self.note_protocol(&host, cx);
             }
             None => {
                 if self.vault.is_some() {
                     host.id = self.hosts.iter().map(|item| item.id).max().unwrap_or(0) + 1;
                 }
+                let machine_changed = self.machines.assign(&mut host);
                 self.hosts.push(host.clone());
                 self.persist_host(&host, cx);
+                if machine_changed {
+                    self.persist_machines(cx);
+                }
                 self.note_protocol(&host, cx);
             }
         }
@@ -1505,10 +1519,23 @@ impl RuTermApp {
         if desktop.token != token {
             return;
         }
+        // 用户主动点「断开」：协议层回的 Closed 不区分主动/异常，靠 UI 侧的标记识别。
+        // 此时直接关标签（与标签 × 一致），不要红色失败卡片 + 重试按钮 + 英文原文。
+        if desktop.closing_by_user {
+            desktop.command = None;
+            desktop.latest = None;
+            desktop.capture_keys = false;
+            desktop.clear_buttons();
+            // 借用在这里自然结束（NLL），随后 close_tab 可安全借用 self。
+            // close_tab → remove_tab 会释放剪贴板、丢弃帧、修正选中态并把状态栏
+            // 置成「已断开」，是主动断开最干净的收尾。
+            self.close_tab(id, cx);
+            return;
+        }
         // 认证失败有时是连上后立刻被服务器掐断（而不是建连报错）：同样退回表单，
         // 让用户改密码重试，而不是停在失败卡片上。
         let auth_failure = desktop_auth_failure(desktop.protocol, &reason);
-        let reason = SharedString::from(reason);
+        let reason = friendly_disconnect_reason(&reason);
         desktop.command = None;
         desktop.latest = None;
         desktop.capture_keys = false;
@@ -1619,6 +1646,9 @@ impl RuTermApp {
         else {
             return;
         };
+        // 打上主动断开标记：协议层的 Closed 事件不区分主动/异常，靠它决定
+        // 收尾时是干净关标签（主动）还是弹失败卡片给重试（异常）。
+        desktop.closing_by_user = true;
         desktop.send(Command::ReleaseAll);
         desktop.send(Command::Close);
         desktop.capture_keys = false;
@@ -3061,6 +3091,20 @@ fn desktop_auth_failure(protocol: Protocol, message: &str) -> bool {
     }
 }
 
+/// 把协议层抛出的英文断开原因翻成中文，避免把 `user initiated disconnect`
+/// 这类底层串直接摆给用户。只精确匹配已知的优雅断开原因，其余（含真实错误链）
+/// 原样保留，不掩盖可排查的信息。
+fn friendly_disconnect_reason(reason: &str) -> SharedString {
+    let friendly = match reason.trim() {
+        "user initiated disconnect" => "会话已由用户断开",
+        "disconnected by user" => "会话已由用户断开",
+        "server initiated disconnect" => "远端已断开会话",
+        "connection closed" => "连接已关闭",
+        other => other,
+    };
+    SharedString::from(friendly.to_string())
+}
+
 /// 桌面密码的进程内缓存键：账号 + 地址 + 端口，换账号不会误用旧密码。
 pub(super) fn desktop_cache_key(host: &str, port: u16, username: &str, domain: &str) -> String {
     let user = if username.is_empty() {
@@ -3218,6 +3262,23 @@ mod tests {
         assert_eq!(
             desktop_cache_key("10.0.0.5", 3389, "", "CORP"),
             "CORP@10.0.0.5:3389"
+        );
+    }
+
+    #[test]
+    fn disconnect_reason_is_localized_without_hiding_real_errors() {
+        assert_eq!(
+            friendly_disconnect_reason("user initiated disconnect").to_string(),
+            "会话已由用户断开"
+        );
+        assert_eq!(
+            friendly_disconnect_reason("  server initiated disconnect  ").to_string(),
+            "远端已断开会话"
+        );
+        // 未知串（含真实错误链）原样保留，不掩盖可排查信息。
+        assert_eq!(
+            friendly_disconnect_reason("CredSSP: STATUS_LOGON_FAILURE").to_string(),
+            "CredSSP: STATUS_LOGON_FAILURE"
         );
     }
 

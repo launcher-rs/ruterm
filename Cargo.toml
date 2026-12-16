@@ -8,14 +8,16 @@ readme = "README.md"
 description = "Rust 远程连接工具，集成 SSH、本地终端、SFTP 与远程桌面"
 
 [dependencies]
-rgpui = { version = "1.8.4", features = ["tokio"] }
-rgpui-platform = "1.8.4"
-rgpui-term = "1.8.4"
+# rgpui 家族统一走 github 源 feat/1.9.0：三者在 rgpui workspace 内是 path 依赖，
+# 必须一起切换，否则会解析出两份 rgpui 类型，Global / EventEmitter 全部对不上。
+rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0", features = ["tokio"] }
+rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+rgpui-term = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 # 检查更新组件：版本比较 / 镜像回退 / 分块下载 / 解压落地都在扩展库里，
 # 项目侧只做菜单、对话框、偏好与状态栏编排（用法参考 launcher-rs/rumark）。
 rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
-russh = { version = "0.64.1", default-features = false, features = ["flate2", "ring", "rsa"] }
-russh-sftp = "3.0.1"
+russh = { version = "0.66", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh-sftp = "4"
 zmodem2 = "0.7.3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "net", "io-util", "time", "fs"] }
 bytes = "1"
@@ -23,19 +25,19 @@ anyhow = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-turso = { version = "0.7.2", default-features = false }
-toasty = { version = "0.11", default-features = false, features = ["turso"] }
-toasty-driver-turso = "0.11"
-argon2 = "0.5"
+turso = { version = "0.8", default-features = false }
+toasty = { version = "0.12", default-features = false, features = ["turso"] }
+toasty-driver-turso = "0.12"
+argon2 = "0.6"
 keyring = "4.2.0"
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 sha2 = "0.11"
 base64 = "0.23"
 # VNC 认证（RFB 的 VNC Authentication 是 DES-ECB 挑战应答，安全性由协议决定）。
 des = "0.9"
 # 远程桌面帧：把 VNC 的 BGRA 快照包成 rgpui `RenderImage` 的帧（与 rgpui 同版本）。
-image = { version = "0.25.10", default-features = false }
+image = { version = "0.25", default-features = false }
 # RDP 客户端（IronRDP）。客户端 + 输入 + 协议层 + 剪贴板重定向；服务端 / 音频不拉进来。
 # 剪贴板在 Windows 上由 ironrdp-cliprdr-native 直接挂系统剪贴板，文本双向自动同步。
 # 本机副本还提供拖放上传的进度登记（写剪贴板前登记，剪贴板线程回报已发送字节）。
@@ -43,7 +45,7 @@ ironrdp-cliprdr-native = { path = "vendor/cliprdr-native" }
 
 # 「检查镜像」用同一套 reqwest 做轻量探测（Release API + 安装包首字节），不重复引入 HTTP 栈。
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
-ironrdp = { version = "0.17", default-features = false, features = [
+ironrdp = { version = "0.18", default-features = false, features = [
     "client",
     "client-clipboard",
     "input",
@@ -51,9 +53,6 @@ ironrdp = { version = "0.17", default-features = false, features = [
     "pdu",
     "native-tls",
 ] }
-# 间接依赖，只为钉版本：ironrdp-connector 要 `sspi ^0.21`，0.21.0 钉了
-# curve25519-dalek 的预发布版（与 russh 已解析的 5.0.0 冲突）；0.21.3 没有这个问题。
-sspi = "=0.21.3"
 # 串口会话（issue #3）：同步 API，读在专用线程里跑，写走 try_clone 出的独立句柄。
 serialport = "4"
 # WebSocket 会话（issue #3）：connect_async 复用 telnet 同款建连流程；
@@ -64,22 +63,26 @@ tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 
 [patch.crates-io]
-# ironrdp-connector 的 CredSSP 唯一用到的是 `picky::key::PrivateKey`。上游
-# 7.0.0-rc.25 把 curve25519-dalek 等钉在预发布版，与 russh 已解析的 5.0.0 /
-# 3.0.0 落在同一兼容区间而无法共存；本地副本只把几个 RustCrypto 依赖跟到
-# 已发布版本，并裁掉不需要的 jose / pkcs12 默认特性，其余代码原样。
-picky = { path = "vendor/picky" }
-# 同理：sspi 的 macOS / iOS 目标依赖钉了 curve25519-dalek / ed25519-dalek 的
-# 预发布版（Windows 构建根本不编译那段），本地副本只把这行跟到已发布版本。
-sspi = { path = "vendor/sspi" }
-# IronRDP 0.17 的剪贴板后端钉在 cliprdr 0.7，而上游原生后端 0.7 只有文本；
-# 本地副本移植上游 0.9 的 Windows 文件剪贴板实现（CF_HDROP / 文件流），
-# 只保留 Windows 后端，Linux 继续走 stub。
+# rgpui-extra 仍从 crates.io 依赖 rgpui ^1.8.3，把它也指到同一 git 源，
+# 否则会同时解析出 rgpui 1.8.4 与 1.9.0 两份，类型互不兼容。
+rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+# IronRDP 0.18 原生后端已自带 Windows 文件剪贴板，但会话授权（多标签只让当前
+# 会话碰系统剪贴板）与拖放上传进度是 RuTerm 专有功能，仍走本地副本（基于上游
+# 0.9，仅保留 Windows 后端，其余平台走 stub）。
+# picky / sspi 的历史补丁已随上游 7.0.0-rc.31 / 0.24 改用已发布依赖而废弃。
 ironrdp-cliprdr-native = { path = "vendor/cliprdr-native" }
+# 上游 ConfigBuilder 把 enable_standard_rdp_security 硬编码成「本机 named-pipe /
+# hv-socket 才开」，TCP 无法显式开启。Ubuntu/xrdp 读不到 TLS 私钥时会静默降级成
+# 不加密 RDP，只有请求 PROTOCOL_RDP 的客户端能连。本地副本只加了一个
+# with_standard_rdp_security(bool) 开关，不调用时行为与上游完全一致。
+ironrdp-client = { path = "vendor/ironrdp-client" }
+# 配套 client patch：放宽协商检查——客户端允许标准安全时，即便广告了 SSL|HYBRID，
+# 也接受服务端回落选 PROTOCOL_RDP（xrdp 私钥不可读时的静默降级）。开关关闭时同上游。
+ironrdp-connector = { path = "vendor/ironrdp-connector" }
 
 [target.'cfg(windows)'.dependencies]
 # 提取 shell 可执行文件的系统图标：Win32 取 HICON，png 编成 rgpui 能直接吃的字节。
-windows = { version = "0.62", default-features = false, features = [
+windows = { version = "0.101", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",

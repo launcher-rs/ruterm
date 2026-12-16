@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use ironrdp::client::config::{ConfigBuilder, Destination};
-use ironrdp::client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent};
+use ironrdp::client::output_channel::output_channel;
+use ironrdp::client::rdp::{RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent};
 use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_cliprdr_native::upload::{UploadProgress, begin_upload, cancel_upload};
@@ -38,12 +39,43 @@ const WALLPAPER_CHECK_DELAY: Duration = Duration::from_millis(900);
 /// 判定「只有图标的黑底」的纯黑像素比例阈值。正常壁纸桌面远低于此值。
 const WALLPAPER_BLACK_THRESHOLD: f64 = 0.80;
 
+/// 把逐档失败累积成一条可读的错误链。
+///
+/// 之前的重试逻辑只显示最后一档的错误（如 `can't satisfy server security
+/// settings`），把第一档真正的 TLS 失败原因吞掉了，排查时极具误导性。现在每档
+/// 失败都记下来，最终失败时一次列全，用户与 AI 都能看到完整的握手过程。
+fn failure_chain(failures: &[(SecurityMode, String)], final_reason: &str) -> String {
+    if failures.is_empty() {
+        return final_reason.to_owned();
+    }
+    let mut parts: Vec<String> = failures
+        .iter()
+        .map(|(mode, reason)| format!("{}：{reason}", mode.label()))
+        .collect();
+    parts.push(format!("最终：{final_reason}"));
+    format!(
+        "连接失败（各档失败原因共 {} 条）：{}",
+        failures.len(),
+        parts.join(" → ")
+    )
+}
+
 /// 连上服务器：建好客户端配置后把会话交给专用线程。
 pub async fn connect(config: Config) -> Result<Session> {
-    let client_config = build_client_config(&config)?;
+    // 容错策略：按 TLS/NLA → 纯 TLS → 明文标准安全 的顺序逐档尝试。前一档首帧前
+    // 失败就自动换下一档，覆盖 Windows NLA、默认 xrdp、TLS 私钥坏掉的 xrdp 等场景。
+    // 各档共用同一组通道，界面无感：重试期间不播报「已断开」，只有最终失败才推
+    // Closed，且 Closed 的原因里带齐每档失败的真实原因。
+    let mut attempts: Vec<(SecurityMode, ironrdp::client::config::Config)> = Vec::new();
+    for mode in SecurityMode::ALL {
+        // 某一档配置构建失败不该挡住其它档：尽力而为。
+        if let Ok(client_config) = build_client_config(&config, mode) {
+            attempts.push((mode, client_config));
+        }
+    }
     let name = config.host.clone();
 
-    let (command_tx, command_rx) = unbounded_channel::<Command>();
+    let (command_tx, mut command_rx) = unbounded_channel::<Command>();
     let (event_tx, event_rx) = unbounded_channel::<Event>();
     let latest = std::sync::Arc::new(Mutex::new(None));
     let clipboard_token = ironrdp_cliprdr_native::allocate_clipboard_session();
@@ -54,13 +86,64 @@ pub async fn connect(config: Config) -> Result<Session> {
         .spawn(move || {
             // WinClipboard is built on this thread inside `RdpClient::run`.
             ironrdp_cliprdr_native::prepare_clipboard_session(clipboard_token);
-            let result = run_session(client_config, name, command_rx, &event_tx, &thread_latest);
-            ironrdp_cliprdr_native::release_clipboard_session(clipboard_token);
-            if let Err(error) = result {
+            let mut attempts = attempts.into_iter();
+            let Some((mut mode, mut current)) = attempts.next() else {
+                // 罕见：所有档位都构建不出配置。必须发 Closed，否则界面假在线。
                 let _ = event_tx.send(Event::Closed {
-                    reason: format!("{error:#}"),
+                    reason: "无法构建任何可用的 RDP 客户端配置".to_string(),
                 });
+                ironrdp_cliprdr_native::release_clipboard_session(clipboard_token);
+                return;
+            };
+            // 逐档累积失败原因，供最终失败时拼成完整链。
+            let mut failures: Vec<(SecurityMode, String)> = Vec::new();
+            loop {
+                let has_fallback = attempts.len() > 0;
+                let result = run_session(
+                    current,
+                    &name,
+                    &mut command_rx,
+                    &event_tx,
+                    &thread_latest,
+                );
+                match result {
+                    Ok(AttemptResult::Retry { reason }) if has_fallback => {
+                        log::warn!(
+                            target: "ruterm::desktop::rdp",
+                            "{} 档首帧前失败，换下一档重试：{reason}",
+                            mode.label()
+                        );
+                        failures.push((mode, reason));
+                        let (next_mode, next_config) = attempts
+                            .next()
+                            .expect("has_fallback 保证还有下一档配置");
+                        mode = next_mode;
+                        current = next_config;
+                        continue;
+                    }
+                    Ok(AttemptResult::Ended { reason }) => {
+                        let _ = event_tx.send(Event::Closed {
+                            reason: failure_chain(&failures, &reason),
+                        });
+                        break;
+                    }
+                    Ok(AttemptResult::Retry { reason }) => {
+                        // 最后一档也失败：把它的原因记进链，别只显示空泛的结束语。
+                        failures.push((mode, reason));
+                        let _ = event_tx.send(Event::Closed {
+                            reason: failure_chain(&failures, "已无更多可用安全档位"),
+                        });
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = event_tx.send(Event::Closed {
+                            reason: failure_chain(&failures, &format!("{error:#}")),
+                        });
+                        break;
+                    }
+                }
             }
+            ironrdp_cliprdr_native::release_clipboard_session(clipboard_token);
         });
     if let Err(error) = spawned {
         // 线程没起来，剪贴板会话登记就没人释放了：确定性泄漏路径，补上。
@@ -76,7 +159,40 @@ pub async fn connect(config: Config) -> Result<Session> {
     })
 }
 
-fn build_client_config(config: &Config) -> Result<ironrdp::client::config::Config> {
+/// 连接的安全档位。按容错顺序逐档尝试：前一档首帧前失败就换下一档。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecurityMode {
+    /// TLS + CredSSP/NLA，同时允许服务端回落 STANDARD（与之前行为一致）。
+    /// 能连支持 NLA 的 Windows，也能连默认安装的 xrdp（协商选 SSL）。
+    Negotiated,
+    /// 只广告 SSL、不带 HYBRID/NLA。对应官方 `ironrdp --security-protocol ssl`，
+    /// 覆盖「带 NLA 位时 xrdp 尝试 NLA 失败并降级」的服务端（issue #314）。
+    TlsOnly,
+    /// 只请求 PROTOCOL_RDP 标准安全（明文），用于 TLS 私钥坏掉的 xrdp。
+    /// 仅在可信网络使用：明文传输、不校验服务端身份。
+    StandardOnly,
+}
+
+impl SecurityMode {
+    /// 容错尝试顺序：最强 → 纯 TLS → 明文兜底。
+    const ALL: [Self; 3] = [Self::Negotiated, Self::TlsOnly, Self::StandardOnly];
+
+    /// 展示给用户的档位名，用于失败链诊断。
+    fn label(self) -> &'static str {
+        match self {
+            Self::Negotiated => "TLS/NLA",
+            Self::TlsOnly => "纯 TLS",
+            Self::StandardOnly => "标准安全（明文）",
+        }
+    }
+}
+
+fn build_client_config(
+    config: &Config,
+    mode: SecurityMode,
+) -> Result<ironrdp::client::config::Config> {
+    let credssp = matches!(mode, SecurityMode::Negotiated);
+    let tls = matches!(mode, SecurityMode::Negotiated | SecurityMode::TlsOnly);
     let mut builder = ConfigBuilder::new()
         .with_destination(Destination::from_parts(config.host.clone(), config.port))
         .with_username(config.username.clone().unwrap_or_default())
@@ -95,9 +211,17 @@ fn build_client_config(config: &Config) -> Result<ironrdp::client::config::Confi
         // `unwrap_or(true)`，单靠 `remotefx:on` 无法排除将来编译进来的 qoi/qoiz；
         // 真正守住这一点的是单测 `client_config_advertises_only_remotefx`。
         .with_codecs(vec!["remotefx:on".to_owned()])
-        .with_credssp(true)
-        // Only disable legacy TLS + graphical login; CredSSP still uses validated TLS.
-        .with_tls(false)
+        // 按档位决定安全广告：
+        // - Negotiated：TLS + CredSSP/NLA，让服务端挑最强档（Windows 走 HYBRID，
+        //   默认 xrdp 走 SSL）；
+        // - TlsOnly：只广告 SSL、不发 NLA 位，对应官方连 xrdp 的推荐模式
+        //   （issue #314：带 NLA 位时部分 xrdp 会协商失败并降级）；
+        // - StandardOnly：只请求 PROTOCOL_RDP 明文标准安全，兜底 TLS 完全不可用的
+        //   服务端。明文仅在可信网络使用。
+        .with_credssp(credssp)
+        .with_tls(tls)
+        // 三档都允许标准安全回落：默认 xrdp 在协商阶段选 STANDARD 时不会被拒。
+        .with_standard_rdp_security(true)
         // 与 mstsc / FreeRDP 的默认行为一致。CredSSP 下这个标志会被服务端忽略，
         // 但保留 false 可以避免以后改用其它认证方式时意外改变会话行为。
         .with_autologon(false)
@@ -115,20 +239,29 @@ fn build_client_config(config: &Config) -> Result<ironrdp::client::config::Confi
     builder.build().context("RDP 参数无效")
 }
 
+/// 一次连接尝试的收尾方式。
+///
+/// `Retry` 表示首帧之前握手失败、值得换安全档位再连一次；`Ended` 是最终结果，
+/// 由调用方统一发 `Event::Closed`，避免重试途中给界面假「已断开」。
+enum AttemptResult {
+    Ended { reason: String },
+    Retry { reason: String },
+}
+
 /// 线程主体：在 current-thread 运行时里跑客户端，同时搬运指令与帧。
 fn run_session(
     client_config: ironrdp::client::config::Config,
-    name: String,
-    mut command_rx: UnboundedReceiver<Command>,
+    name: &str,
+    command_rx: &mut UnboundedReceiver<Command>,
     event_tx: &UnboundedSender<Event>,
     latest: &Mutex<Option<Snapshot>>,
-) -> Result<()> {
+) -> Result<AttemptResult> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("创建 RDP 运行时失败")?;
-    runtime.block_on(async {
-        let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<RdpOutputEvent>(1);
+    Ok(runtime.block_on(async {
+        let (output_tx, mut output_rx) = output_channel(1);
         let client = RdpClient::new(client_config, output_tx);
         let input = client.input_sender();
         let session = client.run();
@@ -159,49 +292,56 @@ fn run_session(
         loop {
             tokio::select! {
                 _ = &mut session => {
-                    // 收尾前排空队列：Terminated 往往就在里面等着。
-                    while let Ok(event) = output_rx.try_recv() {
-                        if matches!(
-                            handle_output(
-                                event,
-                                event_tx,
-                                &mut frame,
-                                &mut announced,
-                                &name,
-                                &mut frames,
-                                &mut wallpaper_check_at,
-                            ),
-                            Output::Ended
+                    // 收尾前排空队列：Terminated / ConnectionFailure 和最后一帧往往还在里面。
+                    // 0.18 的 OutputEventReceiver 只有异步 recv()，会话 future 结束后发送端
+                    // 已关闭，recv() 会先把must-deliver 事件与残留的最新帧吐完再返回 None。
+                    while let Some(event) = output_rx.recv().await {
+                        if let Output::Ended { reason, retry } = handle_output(
+                            event,
+                            event_tx,
+                            &mut frame,
+                            &mut announced,
+                            name,
+                            &mut frames,
+                            &mut wallpaper_check_at,
                         ) {
-                            return;
+                            return if retry {
+                                AttemptResult::Retry { reason }
+                            } else {
+                                AttemptResult::Ended { reason }
+                            };
                         }
                     }
                     // 最后一帧可能还在等节流窗口：结束前补发，别把画面停在上一帧。
                     flush_frame(event_tx, latest, &frame, &mut last_publish);
-                    let _ = event_tx.send(Event::Closed {
+                    return AttemptResult::Ended {
                         reason: "RDP 会话已结束".to_string(),
-                    });
-                    return;
+                    };
                 }
                 event = output_rx.recv() => {
                     let Some(event) = event else {
                         // 客户端任务退出却没走 Terminated（如内部 panic）：输出
-                        // 通道直接关闭。不补发 Closed，UI 会永远停在 Live 假在线。
-                        let _ = event_tx.send(Event::Closed {
+                        // 通道直接关闭。必须让 UI 知道，别永远停在 Live 假在线。
+                        return AttemptResult::Ended {
                             reason: "RDP 客户端输出已中断".to_string(),
-                        });
-                        return;
+                        };
                     };
                     match handle_output(
                         event,
                         event_tx,
                         &mut frame,
                         &mut announced,
-                        &name,
+                        name,
                         &mut frames,
                         &mut wallpaper_check_at,
                     ) {
-                        Output::Ended => return,
+                        Output::Ended { reason, retry } => {
+                            return if retry {
+                                AttemptResult::Retry { reason }
+                            } else {
+                                AttemptResult::Ended { reason }
+                            };
+                        }
                         Output::Dirty => {
                             if last_publish.elapsed() >= FRAME_INTERVAL {
                                 pending_at = flush_or_retry(event_tx, latest, &frame, &mut last_publish);
@@ -215,13 +355,11 @@ fn run_session(
                 }
                 command = command_rx.recv() => {
                     let Some(command) = command else {
-                        // 界面丢弃了指令通道（标签已关）：直接断开。事件接收端
-                        // 多半也已关闭，补发是无害的 no-op，但保险起见路径完整。
-                        let _ = input.send(RdpInputEvent::Close);
-                        let _ = event_tx.send(Event::Closed {
+                        // 界面丢弃了指令通道（标签已关）：直接断开。不再重试。
+                        input.request_close();
+                        return AttemptResult::Ended {
                             reason: "RDP 会话已随标签关闭".to_string(),
-                        });
-                        return;
+                        };
                     };
                     match command {
                         Command::PasteFiles(paths) => {
@@ -326,10 +464,9 @@ fn run_session(
                 }, if close_at.is_some() => {
                     // 服务器没在限时内完成优雅收尾：直接丢连接，但必须让 UI
                     // 知道会话已经结束，否则状态栏永远停在「正在断开远程桌面…」。
-                    let _ = event_tx.send(Event::Closed {
+                    return AttemptResult::Ended {
                         reason: "RDP 连接关闭超时，已强制断开".to_string(),
-                    });
-                    return;
+                    };
                 }
                 // 上传中的文件：远端确认文件列表后替用户按 Ctrl+V，同时回报进度。
                 _ = async {
@@ -408,8 +545,7 @@ fn run_session(
                 }
             }
         }
-    });
-    Ok(())
+    }))
 }
 
 /// 一次拖放上传的界面侧跟踪状态。
@@ -452,8 +588,40 @@ enum Output {
     Alive,
     /// 画面已更新，按节流规则决定何时发布。
     Dirty,
-    /// 连接结束。
-    Ended,
+    /// 连接结束。`retry` 表示首帧前握手失败，值得换安全档位重连。
+    Ended {
+        reason: String,
+        retry: bool,
+    },
+}
+
+/// 判断首帧前的一次失败是否值得换安全档位重试。
+///
+/// 容错优先：只要还没出首帧（握手/协商/认证都还没走完），就尽量换下一档再试，
+/// 因为不同档位（TLS/NLA → 纯 TLS → 明文）走的服务端路径差异很大，一档失败另一
+/// 档往往能成。只有两类不重试：
+///  1. 首帧已出（`announced`）：握手早已通过，之后断开是会话中问题，换档无意义；
+///  2. 网络层致命错误（连接被拒、主机不可达、超时等）：换任何档位都一样连不上，
+///     重试只会拖长用户等待，不如直接把完整错误报出来。
+///
+/// 注意「can't satisfy server security settings」这类协商失败**要**重试——它正是
+/// 明文兜底档要救的场景（服务端要求 RC4 时换档也救不了，但会让错误链更完整）。
+fn is_retryable_failure(reason: &str, announced: bool) -> bool {
+    if announced {
+        return false;
+    }
+    // 网络层致命错误：换档位改变的是 RDP 安全协商，救不了 TCP/DNS 层的失败。
+    const FATAL_MARKERS: [&str; 8] = [
+        "Connection refused",
+        "os error 111",
+        "Network is unreachable",
+        "os error 101",
+        "No route to host",
+        "os error 113",
+        "Name or service not known",
+        "timed out",
+    ];
+    !FATAL_MARKERS.iter().any(|marker| reason.contains(marker))
 }
 
 /// 把 `frame` 里最新整帧转成快照发布；返回是否真的发布成功。
@@ -528,24 +696,23 @@ fn handle_output(
             // IronRDP 的 Error Display 只打印 `[context] kind`，真正的底层原因
             // （如 Connection refused / 主机不可达）挂在 source 链上，必须用
             // report() 展开，否则用户只看到「custom error」无从排查。
-            let _ = event_tx.send(Event::Closed {
-                reason: error.report().to_string(),
-            });
-            Output::Ended
+            let reason = error.report().to_string();
+            let retry = is_retryable_failure(&reason, *announced);
+            Output::Ended { reason, retry }
         }
         RdpOutputEvent::Terminated(result) => {
             let reason = match result {
                 Ok(reason) => reason.to_string(),
                 Err(error) => error.to_string(),
             };
-            let _ = event_tx.send(Event::Closed { reason });
-            Output::Ended
+            let retry = is_retryable_failure(&reason, *announced);
+            Output::Ended { reason, retry }
         }
-        // 远端指针由服务端绘制在画面里；本机鼠标形状照旧，不用这些事件。
-        RdpOutputEvent::PointerDefault
-        | RdpOutputEvent::PointerHidden
-        | RdpOutputEvent::PointerPosition { .. }
-        | RdpOutputEvent::PointerBitmap(_) => Output::Alive,
+        // 其余事件（连接边界 / 认证 / 显示控制 / 指针 / RAIL / 自动重连等）：
+        // 本项目只以 Image 驱动画面、以首帧判定已连接，这些附加事件统一当
+        // 「会话仍活着」。上游 0.18 新增了三十多个变体，用 `_` 兜住，避免
+        // 每加一个变体就在这里补一条无意义的分支。真正致命的两类已在上面处理。
+        _ => Output::Alive,
     }
 }
 
@@ -629,14 +796,14 @@ fn publish_frame(latest: &Mutex<Option<Snapshot>>, frame: &Frame) -> bool {
 fn handle_command(
     command: Command,
     database: &mut Database,
-    input: &UnboundedSender<RdpInputEvent>,
+    input: &RdpInputSender,
     latest: &Mutex<Option<Snapshot>>,
     frame: Option<&Frame>,
     held: &mut HeldInput,
 ) -> bool {
     match command {
         Command::Close => {
-            let _ = input.send(RdpInputEvent::Close);
+            input.request_close();
             true
         }
         Command::Pointer { x, y, buttons } => {
@@ -701,7 +868,7 @@ impl HeldInput {
         }
     }
 
-    fn release_all(&mut self, database: &mut Database, input: &UnboundedSender<RdpInputEvent>) {
+    fn release_all(&mut self, database: &mut Database, input: &RdpInputSender) {
         let mut operations = Vec::new();
         for index in 0..512u16 {
             let scancode = (index & 0x100 != 0, (index & 0xFF) as u8);
@@ -730,12 +897,12 @@ impl HeldInput {
 
 fn send_input(
     database: &mut Database,
-    input: &UnboundedSender<RdpInputEvent>,
+    input: &RdpInputSender,
     operations: impl IntoIterator<Item = Operation>,
 ) {
     let events = database.apply(operations);
     if !events.is_empty() {
-        let _ = input.send(RdpInputEvent::FastPath(events));
+        let _ = input.try_send(RdpInputEvent::FastPath(events));
     }
 }
 
@@ -905,7 +1072,8 @@ mod tests {
             domain: None,
             size: (1280, 800),
         };
-        let client = build_client_config(&config).expect("配置有效");
+        let client =
+            build_client_config(&config, SecurityMode::Negotiated).expect("配置有效");
         let codecs = &client
             .connector()
             .bitmap
@@ -916,6 +1084,189 @@ mod tests {
         assert_eq!(codecs.len(), 1, "只应广告 RemoteFX 一种编解码器");
         // CODEC_ID_REMOTEFX == 3；QOI(0x0A)/QOIZ(0x0B) 都不应在列。
         assert_eq!(codecs[0].id, 3);
+    }
+
+    #[test]
+    fn client_config_advertises_tls_and_credssp() {
+        // 守住 Ubuntu/xrdp 兼容性：必须同时广告 TLS 与 CredSSP。
+        // 只报 HYBRID 时，没有 NLA 的 xrdp 会选 STANDARD_RDP_SECURITY，
+        // IronRDP 随即以「client advertised ... but server selected ...」断开。
+        let config = Config {
+            protocol: crate::desktop::Protocol::Rdp,
+            host: "127.0.0.1".to_owned(),
+            port: 3389,
+            password: None,
+            shared: false,
+            username: Some("tester".to_owned()),
+            domain: None,
+            size: (1280, 800),
+        };
+        let client =
+            build_client_config(&config, SecurityMode::Negotiated).expect("配置有效");
+        let connector = client.connector();
+        assert!(connector.enable_tls, "必须广告 TLS 才能连没有 NLA 的 xrdp");
+        assert!(connector.enable_credssp, "支持 NLA 的 Windows 服务端仍应走 CredSSP");
+        // xrdp 把 negotiate 静默降级成 STANDARD 时，允许回落才连得上（vendor patch）。
+        assert!(
+            connector.enable_standard_rdp_security,
+            "必须允许回落到标准 RDP 安全，否则只给 STANDARD 的 xrdp 会被拒"
+        );
+    }
+
+    #[test]
+    fn fallback_config_uses_standard_security_only() {
+        // 回落档：TLS 私钥坏掉的 xrdp 在 SSL 握手时 RST，改用只请求 PROTOCOL_RDP
+        // 的标准安全重连。此时不能广告 TLS/CredSSP，否则服务端又会选中 SSL。
+        let config = Config {
+            protocol: crate::desktop::Protocol::Rdp,
+            host: "127.0.0.1".to_owned(),
+            port: 3389,
+            password: None,
+            shared: false,
+            username: Some("tester".to_owned()),
+            domain: None,
+            size: (1280, 800),
+        };
+        let client =
+            build_client_config(&config, SecurityMode::StandardOnly).expect("回落配置有效");
+        let connector = client.connector();
+        assert!(!connector.enable_tls, "回落档不能广告 TLS");
+        assert!(!connector.enable_credssp, "回落档不能广告 CredSSP");
+        assert!(
+            connector.enable_standard_rdp_security,
+            "回落档必须走标准 RDP 安全"
+        );
+    }
+
+    #[test]
+    fn tls_only_config_advertises_ssl_without_credssp() {
+        // 纯 TLS 档（issue #314 推荐的连 xrdp 模式）：广告 SSL、不发 NLA 位，
+        // 但仍允许标准安全兜底。
+        let config = Config {
+            protocol: crate::desktop::Protocol::Rdp,
+            host: "127.0.0.1".to_owned(),
+            port: 3389,
+            password: None,
+            shared: false,
+            username: Some("tester".to_owned()),
+            domain: None,
+            size: (1280, 800),
+        };
+        let client = build_client_config(&config, SecurityMode::TlsOnly).expect("配置有效");
+        let connector = client.connector();
+        assert!(connector.enable_tls, "纯 TLS 档必须广告 SSL");
+        assert!(!connector.enable_credssp, "纯 TLS 档不能带 NLA 位");
+        assert!(
+            connector.enable_standard_rdp_security,
+            "纯 TLS 档仍允许标准安全兜底"
+        );
+    }
+
+    #[test]
+    fn retry_gate_prefers_tolerance() {
+        // 容错优先：首帧前的握手/协商失败一律换档重试，只有网络层致命错误和
+        // 首帧已出才不重试。
+        let tls = "[TLS upgrade] custom error, caused by: 远程主机强迫关闭了一个现有的连接。 (os error 10054)";
+        assert!(is_retryable_failure(tls, false));
+        assert!(!is_retryable_failure(tls, true));
+        // 协商层面的失败：换档有救（明文兜底档走的就是不同路径）。
+        assert!(is_retryable_failure("[can't satisfy server security settings] general error", false));
+        assert!(is_retryable_failure("HYBRID_REQUIRED_BY_SERVER", false));
+        // 网络层致命错误：换档位救不了。
+        assert!(!is_retryable_failure("Connection refused (os error 111)", false));
+        assert!(!is_retryable_failure("Network is unreachable (os error 101)", false));
+        assert!(!is_retryable_failure("connection timed out", false));
+    }
+
+    #[test]
+    fn failure_chain_lists_every_attempt() {
+        // 失败链必须包含每一档的真实原因，而不是只显示最后一档。
+        let failures = vec![
+            (SecurityMode::Negotiated, "[TLS upgrade] 10054".to_string()),
+            (
+                SecurityMode::TlsOnly,
+                "can't satisfy server security settings".to_string(),
+            ),
+        ];
+        let chain = failure_chain(&failures, "已无更多可用安全档位");
+        assert!(chain.contains("TLS/NLA"), "链里要标出第一档：{chain}");
+        assert!(chain.contains("10054"), "链里要有第一档的真实错误：{chain}");
+        assert!(chain.contains("纯 TLS"), "链里要标出第二档：{chain}");
+        assert!(
+            chain.contains("can't satisfy server security settings"),
+            "链里要有第二档的真实错误：{chain}"
+        );
+        assert!(chain.contains("共 2 条"), "链要说明失败条数：{chain}");
+        // 没有历史失败时原样返回最终原因。
+        assert_eq!(failure_chain(&[], "会话已结束"), "会话已结束");
+    }
+
+    /// 手动诊断：连一台真实 xrdp，打印协商细节与完整错误链。
+    /// 运行：`RDP_PROBE_HOST=192.168.31.6 RUST_LOG=ironrdp=debug cargo test --bin ruterm probe_live -- --ignored --nocapture`
+    #[test]
+    #[ignore = "需要可连通的真实 RDP 服务器"]
+    fn probe_live_security_negotiation() {
+        let host = std::env::var("RDP_PROBE_HOST").unwrap_or_else(|_| "192.168.31.6".to_owned());
+        let port: u16 = std::env::var("RDP_PROBE_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(3389);
+        let username = std::env::var("RDP_PROBE_USER").unwrap_or_else(|_| "ubuntu".to_owned());
+        let password = std::env::var("RDP_PROBE_PASS").unwrap_or_default();
+        for mode in SecurityMode::ALL {
+            eprintln!("\n========== probe mode={mode:?} host={host}:{port} ==========");
+            let cfg = Config {
+                protocol: crate::desktop::Protocol::Rdp,
+                host: host.clone(),
+                port,
+                password: Some(password.clone()),
+                shared: false,
+                username: Some(username.clone()),
+                domain: None,
+                size: (1024, 768),
+            };
+            let client_config = build_client_config(&cfg, mode).expect("配置有效");
+            let token = ironrdp_cliprdr_native::allocate_clipboard_session();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                ironrdp_cliprdr_native::prepare_clipboard_session(token);
+                let (output_tx, mut output_rx) = output_channel(1);
+                let client = RdpClient::new(client_config, output_tx);
+                let session = client.run();
+                tokio::pin!(session);
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    loop {
+                        tokio::select! {
+                            _ = &mut session => {
+                                while let Some(event) = output_rx.recv().await {
+                                    eprintln!("[drain] {event:?}");
+                                }
+                                break;
+                            }
+                            event = output_rx.recv() => {
+                                match event {
+                                    Some(RdpOutputEvent::ConnectionFailure(err)) => {
+                                        eprintln!("[FAIL] report: {}", err.report());
+                                        break;
+                                    }
+                                    Some(RdpOutputEvent::Terminated(result)) => {
+                                        eprintln!("[TERM] {result:?}");
+                                        break;
+                                    }
+                                    Some(other) => eprintln!("[event] {other:?}"),
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                })
+                .await;
+                if outcome.is_err() {
+                    eprintln!("[probe] timeout after 20s");
+                }
+                ironrdp_cliprdr_native::release_clipboard_session(token);
+            });
+        }
     }
 
     #[test]

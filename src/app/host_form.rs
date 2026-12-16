@@ -19,6 +19,22 @@ use crate::tr;
 use super::remote_desktop::{desktop_cache_key, store_desktop_secret_after_save};
 use super::*;
 
+/// 新建表单的预填种子：局域网发现 / "为机器添加协议"都会用它带初值进入表单。
+pub(super) struct FormSeed {
+    /// 目标协议。
+    pub(super) protocol: ProtocolKind,
+    /// 主机地址（串口为设备路径）。
+    pub(super) host: String,
+    /// 端口；`None` 表示用协议默认端口（桌面 / SSH 通常如此）。
+    pub(super) port: Option<u16>,
+    /// 展示名预填（"为机器添加协议"沿用机器展示名）。
+    pub(super) name: Option<String>,
+    /// 登录用户预填。
+    pub(super) user: Option<String>,
+    /// 新建端点要归属的机器 id；0＝新建一台机器（迁移时按地址再归并）。
+    pub(super) machine_id: i64,
+}
+
 /// 新建/编辑主机表单（各字段为受控输入状态）。
 pub(super) struct NewHostForm {
     /// 连接协议：决定下方哪些字段与认证方式有效。
@@ -62,6 +78,9 @@ pub(super) struct NewHostForm {
     /// Some(id)＝编辑既有主机（保存时按该 id 原位替换）。
     /// 用 id 而非下标：表单开着时列表可能被后台整表替换，下标会指向别的行。
     pub(super) editing: Option<i64>,
+    /// 保存后端点归属的机器 id；编辑沿用原值，"为机器添加协议"沿用该机器。
+    /// 0＝新建机器，迁移阶段按地址归并。
+    pub(super) machine_id: i64,
 }
 
 impl RuTermApp {
@@ -101,13 +120,71 @@ impl RuTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_form_with(None, Some((protocol, host, port)), None, window, cx);
+        self.open_form_with(
+            None,
+            Some(FormSeed {
+                protocol,
+                host,
+                port: Some(port),
+                name: None,
+                user: None,
+                machine_id: 0,
+            }),
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// 为一台已有机器新增协议连接：地址 / 展示名 / 登录用户 / 分组沿用代表端点，
+    /// 协议换成用户选的那个（如 Ubuntu 上再加一条 RDP）。保存后因地址相同，
+    /// 会自动并回同一台机器行。
+    pub(super) fn open_form_for_machine(
+        &mut self,
+        sample_host_id: i64,
+        protocol: ProtocolKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self
+            .hosts
+            .iter()
+            .find(|host| host.id == sample_host_id)
+            .cloned()
+        else {
+            return;
+        };
+        let group = self
+            .sidebar
+            .group_of(source.id)
+            .map(|name| SharedString::from(name.to_string()));
+        // 串口设备路径不能当成远程地址复用；其它协议直接沿用同一台机器的地址。
+        let host = if source.protocol == ProtocolKind::Serial {
+            String::new()
+        } else {
+            source.host.clone()
+        };
+        let owned_machine_id = source.machine_id;
+        self.open_form_with(
+            None,
+            Some(FormSeed {
+                protocol,
+                host,
+                port: None,
+                name: Some(source.name),
+                user: Some(source.user),
+                machine_id: owned_machine_id,
+            }),
+            group,
+            window,
+            cx,
+        );
     }
 
     fn open_form_with(
         &mut self,
         edit_id: Option<i64>,
-        seed: Option<(ProtocolKind, String, u16)>,
+        seed: Option<FormSeed>,
         group: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -117,7 +194,7 @@ impl RuTermApp {
         let protocol = existing
             .as_ref()
             .map(|host| host.protocol)
-            .or_else(|| seed.as_ref().map(|(protocol, _, _)| *protocol))
+            .or_else(|| seed.as_ref().map(|seed| seed.protocol))
             .unwrap_or_default();
         let auth = existing
             .as_ref()
@@ -150,7 +227,10 @@ impl RuTermApp {
                 let input = InputState::new(window, cx).placeholder(placeholder_name);
                 match &existing {
                     Some(host) => input.default_value(host.name.clone()),
-                    None => input,
+                    None => match seed.as_ref().and_then(|seed| seed.name.as_ref()) {
+                        Some(name) => input.default_value(name.clone()),
+                        None => input,
+                    },
                 }
             }),
             host: cx.new(|cx| {
@@ -163,17 +243,19 @@ impl RuTermApp {
                 let input = InputState::new(window, cx).placeholder(host_placeholder);
                 match &existing {
                     Some(host) => input.default_value(host.host.clone()),
-                    None => match &seed {
-                        Some((_, host, _)) => input.default_value(host.clone()),
-                        None => input,
+                    None => match seed.as_ref().map(|seed| seed.host.as_str()) {
+                        Some(host) if !host.is_empty() => input.default_value(host.to_string()),
+                        _ => input,
                     },
                 }
             }),
             port: cx.new(|cx| {
                 // 没有默认端口的协议（裸 TCP 必填、串口无端口）留空，不预填 0。
+                // seed 显式给了端口（局域网发现）就用它；否则按协议默认端口。
                 let default_port = seed
                     .as_ref()
-                    .map(|(_, _, port)| port.to_string())
+                    .and_then(|seed| seed.port)
+                    .map(|port| port.to_string())
                     .unwrap_or_else(|| {
                         let port = protocol.default_port();
                         if port == 0 {
@@ -191,7 +273,10 @@ impl RuTermApp {
                 let input = InputState::new(window, cx).placeholder(tr!(cx, "登录用户名"));
                 match &existing {
                     Some(host) => input.default_value(host.user.clone()),
-                    None => input,
+                    None => match seed.as_ref().and_then(|seed| seed.user.as_ref()) {
+                        Some(user) => input.default_value(user.clone()),
+                        None => input,
+                    },
                 }
             }),
             key_path: cx.new(|cx| {
@@ -231,6 +316,11 @@ impl RuTermApp {
             }),
             ws_tls: saved_ws.tls,
             editing: edit_id,
+            machine_id: existing
+                .as_ref()
+                .map(|host| host.machine_id)
+                .or_else(|| seed.as_ref().map(|seed| seed.machine_id))
+                .unwrap_or(0),
         };
         self.new_host = Some(form);
         // 表单打开即把焦点交给"主机地址"输入框：退格/删除等键位动作只在输入框
@@ -322,6 +412,7 @@ impl RuTermApp {
         let mut host = HostConfig {
             protocol,
             id: 0,
+            machine_id: form.machine_id,
             name: form.name.read(cx).value().trim().to_string(),
             host: host_raw.clone(),
             port,
@@ -401,8 +492,14 @@ impl RuTermApp {
                 host.id = current.id;
                 host.favorite = current.favorite;
                 let was_inline = current.key_inline;
+                let machine_changed = self.machines.assign(&mut host);
+                // 编辑代表端点的展示名即改机器名：机器是一等公民，整行统一显示。
+                let renamed = self.machines.rename(host.machine_id, &host.name);
                 self.hosts[index] = host.clone();
                 self.persist_host(&host, cx);
+                if machine_changed || renamed {
+                    self.persist_machines(cx);
+                }
                 self.note_jump(&host, cx);
                 self.note_protocol(&host, cx);
                 self.note_host_extras(&host, cx);
@@ -431,8 +528,12 @@ impl RuTermApp {
         if self.vault.is_some() {
             host.id = self.hosts.iter().map(|item| item.id).max().unwrap_or(0) + 1;
         }
+        let machine_changed = self.machines.assign(&mut host);
         self.hosts.push(host.clone());
         self.persist_host(&host, cx);
+        if machine_changed {
+            self.persist_machines(cx);
+        }
         self.note_jump(&host, cx);
         self.note_protocol(&host, cx);
         self.note_host_extras(&host, cx);
@@ -599,16 +700,17 @@ impl RuTermApp {
                 return;
             };
             let label = path
+                .path()
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
+                .unwrap_or_else(|| path.path().display().to_string());
             // 先按文件大小预检再整读：误选 ISO / 视频等大文件时，不至于把
             // 几 GB 先同步读进内存再做 64 KB 上限判定。
-            let read = match std::fs::metadata(&path) {
+            let read = match std::fs::metadata(path.path()) {
                 Ok(metadata) if metadata.len() > MAX_INLINE_KEY_BYTES as u64 => Err(
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "文件过大"),
                 ),
-                _ => std::fs::read_to_string(&path),
+                _ => std::fs::read_to_string(path.path()),
             };
             let _ = cx.with_window(entity_id, move |_, cx| {
                 entity.update(cx, move |this, cx| {
@@ -682,7 +784,7 @@ impl RuTermApp {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(path) = paths.first()
             {
-                let value = path.to_string_lossy().into_owned();
+                let value = path.path().to_string_lossy().into_owned();
                 let _ = cx.with_window(entity_id, move |window, cx| {
                     input.update(cx, |state, cx| {
                         state.set_value(value, window, cx);
@@ -1482,6 +1584,21 @@ impl RuTermApp {
         cx.spawn(async move |_, _| {
             if let Err(error) = vault.set_setting("host_extras", &json).await {
                 log::warn!("写入库内协议附加参数失败: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// 机器实体与端点归属落库；加密库不可用时退回旧 settings.json。
+    pub(super) fn persist_machines(&self, cx: &mut Context<Self>) {
+        let json = self.machines.to_json();
+        let Some(vault) = self.vault.clone() else {
+            self.store.save_machines(&json);
+            return;
+        };
+        cx.spawn(async move |_, _| {
+            if let Err(error) = vault.set_setting("machines", &json).await {
+                log::warn!("写入库内机器实体失败: {error}");
             }
         })
         .detach();

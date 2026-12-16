@@ -220,6 +220,7 @@ mod tests {
         HostConfig {
             protocol: ProtocolKind::Ssh,
             id: 1,
+            machine_id: 0,
             name: "测试机".into(),
             host: "example.com".into(),
             port: 22,

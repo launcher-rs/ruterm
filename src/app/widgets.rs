@@ -65,6 +65,7 @@ impl RuTermApp {
     /// 走框架的 `PopupMenu`（`deferred + anchored` 独立图层）而不是手搭浮层：
     /// 手搭的绝对定位浮层留在普通图层里，会被后画的兄弟节点压住 hitbox，
     /// 菜单项收不到 mouse-up，点下去只关菜单不触发。
+    #[allow(clippy::too_many_arguments)] // 菜单构建所需的上下文（目标/分组/排序/实体/窗口/菜单）
     pub(super) fn context_menu(
         target: MenuTarget,
         groups: Vec<SharedString>,
@@ -72,7 +73,8 @@ impl RuTermApp {
         sort: SidebarSort,
         entity: Entity<RuTermApp>,
         menu: PopupMenu,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let menu = menu.min_w(px(168.0));
         // 主机行右键「远程桌面…」：用该行地址预填；空白 / 分组处则打开空表单。
@@ -89,18 +91,24 @@ impl RuTermApp {
         };
         // 服务器重装 / 改密码后，用户需要同时重记主机指纹和改保存的密码。
         // 只对 SSH 主机显示；私钥与密码主机都适用。
-        let is_ssh = match &target {
-            MenuTarget::HostId(id) => entity
-                .read(cx)
-                .hosts
-                .iter()
-                .any(|host| host.id == *id && host.protocol == ProtocolKind::Ssh),
-            _ => false,
+        // 一台机器已配置的协议：菜单只补未配置的那些（串口是本机设备路径，不复用地址）。
+        let machine_protocols: Vec<ProtocolKind> = match &target {
+            MenuTarget::HostId(id) => {
+                let app = entity.read(cx);
+                let ids = app.machine_member_ids(*id);
+                app.hosts
+                    .iter()
+                    .filter(|host| ids.contains(&host.id))
+                    .map(|host| host.protocol)
+                    .collect()
+            }
+            _ => Vec::new(),
         };
+        let is_ssh = machine_protocols.contains(&ProtocolKind::Ssh);
         let menu = match &target {
             MenuTarget::HostId(id) => {
                 let id = *id;
-                let menu = menu
+                let mut menu = menu
                     .item(Self::menu_item(
                         entity.clone(),
                         tr!(cx, "编辑"),
@@ -111,8 +119,51 @@ impl RuTermApp {
                             this.open_form_at(Some(id), None, window, cx);
                         },
                     ))
-                    .separator()
-                    // 非手动排序下这几项不生效，禁用比隐藏更容易让人看懂现在为什么不动。
+                    .separator();
+                // 「为这台机器添加协议」：同一地址换新协议（如 Ubuntu 上再加 RDP / VNC），
+                // 保存后会自动并回同一行，只多一个 chip。
+                let addable = [
+                    ProtocolKind::Ssh,
+                    ProtocolKind::Rdp,
+                    ProtocolKind::Vnc,
+                    ProtocolKind::Telnet,
+                    ProtocolKind::Tcp,
+                    ProtocolKind::Ws,
+                ];
+                let missing: Vec<ProtocolKind> = addable
+                    .into_iter()
+                    .filter(|protocol| !machine_protocols.contains(protocol))
+                    .collect();
+                if !missing.is_empty() {
+                    // 收进二级菜单，避免主菜单被一串协议撑得过长。
+                    let sub_entity = entity.clone();
+                    menu = menu.submenu(
+                        tr!(cx, "为这台机器添加连接"),
+                        window,
+                        cx,
+                        move |submenu, _, _| {
+                            let mut submenu = submenu;
+                            for protocol in missing.clone() {
+                                let label = protocol.label();
+                                let sub_entity = sub_entity.clone();
+                                submenu = submenu.item(Self::menu_item(
+                                    sub_entity,
+                                    label,
+                                    None,
+                                    false,
+                                    false,
+                                    move |this, window, cx| {
+                                        this.open_form_for_machine(id, protocol, window, cx);
+                                    },
+                                ));
+                            }
+                            submenu
+                        },
+                    );
+                    menu = menu.separator();
+                }
+                // 非手动排序下这几项不生效，禁用比隐藏更容易让人看懂现在为什么不动。
+                menu = menu
                     .item(
                         Self::menu_item(
                             entity.clone(),
@@ -146,8 +197,8 @@ impl RuTermApp {
                         )
                         .disabled(sort != SidebarSort::Manual),
                     )
-                    .separator()
-                    .item(Self::menu_item(
+                    .separator();
+                menu = menu.item(Self::menu_item(
                         entity.clone(),
                         "Ping",
                         None,
@@ -218,21 +269,28 @@ impl RuTermApp {
                 false,
                 move |this, window, cx| match host_id {
                     Some(id) => {
+                        let ids = this.machine_member_ids(id);
+                        // 机器里已有 RDP / VNC 端点就直接连它，而不是新开一个空表单。
+                        let desktop = this
+                            .hosts
+                            .iter()
+                            .find(|host| ids.contains(&host.id) && host.protocol.is_desktop())
+                            .cloned();
+                        if let Some(host) = desktop {
+                            this.open_desktop_for_saved(&host, window, cx);
+                            return;
+                        }
                         let Some(host) = this.hosts.iter().find(|host| host.id == id).cloned()
                         else {
                             return;
                         };
-                        if host.protocol.is_desktop() {
-                            this.open_desktop_for_saved(&host, window, cx);
-                        } else {
-                            this.open_desktop_prefilled(
-                                Protocol::Vnc,
-                                host.host,
-                                Protocol::Vnc.default_port(),
-                                window,
-                                cx,
-                            );
-                        }
+                        this.open_desktop_prefilled(
+                            Protocol::Vnc,
+                            host.host,
+                            Protocol::Vnc.default_port(),
+                            window,
+                            cx,
+                        );
                     }
                     None => this.new_desktop_with(None, window, cx),
                 },

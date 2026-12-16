@@ -19,7 +19,7 @@ pub enum AuthMethod {
 }
 
 /// 连接协议。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtocolKind {
     /// SSH（旧配置没有该字段时按它处理）。
     #[default]
@@ -67,6 +67,13 @@ pub struct HostConfig {
     /// 加密库中的主键（旧 JSON 数据迁移前为 0，入库时分配）
     #[serde(default)]
     pub id: i64,
+    /// 所属机器实体 id（0＝尚未归属，启动迁移时按地址分配）。
+    ///
+    /// 与 protocol / jump / extras 同构：hosts 表列固定，不进表，加密库模式随
+    /// `settings.machines` 键回填，降级模式随 sessions.json 落盘。多个协议端点
+    /// （SSH / RDP / VNC…）共享同一 machine_id 即表示属于同一台机器。
+    #[serde(default)]
+    pub machine_id: i64,
     /// 展示名
     pub name: String,
     /// 主机地址
@@ -195,6 +202,55 @@ impl HostExtras {
     }
 }
 
+/// 机器实体（一等公民）：一台物理 / 逻辑机器，名下可挂任意多个协议端点。
+///
+/// 与旧的「按地址即时聚合」不同，机器有独立的 id 与展示名，端点通过
+/// [`HostConfig::machine_id`] 显式归属。这样 SSH 用域名、RDP 用 IP 的两条端点
+/// 也能明确归到同一台机器；机器改名 / 收藏 / 整台删除都不依赖地址字符串比对。
+///
+/// 持久化：不进 hosts 表（见 [`crate::vault::HOST_KEYS_SETTING`] 注释——toasty 加列
+/// 要手工 ALTER 旧库），随 `settings.machines` 键落盘。老用户升级不需要 DDL：
+/// 读不到该键即按空处理，再由启动迁移把旧端点按地址聚合、分配 id 并写回。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    /// 机器 id（全库唯一，由 MachinePrefs 分配）。
+    pub id: i64,
+    /// 机器展示名（独立于各端点自己的展示名）。
+    pub name: String,
+    /// 机器的规范地址（迁移时的分组依据；归属以端点的 machine_id 为准）。
+    pub address: String,
+    /// 机器是否收藏。
+    #[serde(default)]
+    pub favorite: bool,
+}
+
+/// 一台机器在列表里的聚合：同一个主机地址上的多个协议端点（SSH / RDP / VNC…）
+/// 合成一行，每个端点显示成一个协议 chip。
+///
+/// 这是「只按地址推导」的视图层聚合，用于尚未归属 machine_id 的旧端点、以及搜索
+/// 命中后的临时分组。一等公民是 [`Machine`]：归属一旦写入 machine_id，列表改按
+/// machine_id 聚合（见 `app::hosts`），不再依赖地址字符串。
+/// 地址为空（理论上不会发生，表单会校验）时用 id 兜底，避免所有空地址端点被并成一台。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineGroup {
+    /// 规范化后的机器地址（分组键）。
+    pub key: String,
+    /// 代表端点的下标（组内第一个，用于排序 / 分组 / 收藏）。
+    pub primary: usize,
+    /// 该机器全部端点的下标（含 primary）。
+    pub members: Vec<usize>,
+}
+
+/// 机器分组键：地址去空白 + 转小写。串口的 host 装的是设备路径，同样适用。
+pub fn machine_key(host: &HostConfig) -> String {
+    let key = host.host.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        format!("id:{}", host.id)
+    } else {
+        key
+    }
+}
+
 impl HostConfig {
     /// 列表副标题（user@host:port；Telnet 没有登录用户时只写 host:port；
     /// 串口没有端口概念，只写设备路径）。
@@ -272,6 +328,9 @@ pub struct Settings {
     /// 主机 → 跳板机映射（序列化成 JSON 字符串，键是主机 id）。
     #[serde(default)]
     pub jumps: String,
+    /// 机器实体 + 端点归属（序列化成 JSON 字符串；键是 machine id / host id）。
+    #[serde(default)]
+    pub machines: String,
     /// 主机 → 协议映射（序列化成 JSON 字符串，键是主机 id；只记录非 SSH 的项）。
     #[serde(default)]
     pub protocols: String,
@@ -483,6 +542,12 @@ impl SessionStore {
         self.update_settings(|settings| settings.jumps = json);
     }
 
+    /// 降级模式（无加密库）下保存机器实体与端点归属。
+    pub fn save_machines(&self, json: &str) {
+        let json = json.to_string();
+        self.update_settings(|settings| settings.machines = json);
+    }
+
     /// 降级模式（无加密库）下保存主机协议映射。
     pub fn save_protocols(&self, json: &str) {
         let json = json.to_string();
@@ -647,6 +712,7 @@ mod tests {
         HostConfig {
             protocol: ProtocolKind::Ssh,
             id: 1,
+            machine_id: 0,
             name: name.to_string(),
             host: "example.com".to_string(),
             port: 22,

@@ -1581,6 +1581,7 @@ impl RuTermApp {
             }
             let _ = cx.with_window(entity_id, move |_window, cx| {
                 entity.update(cx, move |this, cx| {
+                    let paths = paths.into_iter().map(Into::into).collect();
                     this.upload_paths(tab_id, dir.clone(), paths, cx);
                 });
             });
@@ -1646,14 +1647,16 @@ impl RuTermApp {
             let _ = cx.with_window(entity_id, move |_window, cx| {
                 entity.update(cx, move |this, cx| {
                     // 记住这次选的目录：连着下载多个文件不必反复挑位置。
-                    if let Some(parent) = path.parent() {
+                    if let Some(parent) = path.path().parent() {
                         let parent = parent.to_path_buf();
                         if this.download_dir.as_deref() != Some(parent.as_path()) {
                             this.download_dir = Some(parent);
                             this.persist_local_files(cx);
                         }
                     }
-                    this.start_download(tab_id, path, remote, false, cx);
+                    // 桌面保存目标的 commit 是空操作（仅 Android SAF 需要导出），
+                    // 直接取出真实路径交给异步下载即可。
+                    this.start_download(tab_id, path.into_path(), remote, false, cx);
                 });
             });
         })
