@@ -266,14 +266,12 @@
   回滚 20 → 84 → 107 行、选区 39 → 103 → 126 行，滚到历史顶部即停；反向拖到底缘 →
   回滚 107 → 23 → 8 行；在标签栏 / 状态栏上（终端界外）松开鼠标即结束拖选，
   松开后再等 3s 画面不再自滚、选区保留（截图核对）。
-  **发布依赖**：修复推到 rgpui 仓库的 `feat/diff`（上游日常改动都走这条分支），
-  `cargo test -p rgpui-term` 在该分支 47 项全绿。`ruterm/Cargo.toml` 用 git 源把
-  rgpui / rgpui-platform / rgpui-term 一起指到 `branch = "feat/diff"`
-  （`Cargo.lock` 锁在当前 `4f8c1f3f`，上游有新提交时 `cargo update -p rgpui-term` 跟进）——
-  不能只换 rgpui-term：rgpui 对 rgpui-platform / rgpui-windows 等是 path 依赖，
-  只换一个会出现两份 rgpui 类型、`Global` / `EventEmitter` 全部对不上。
-  不用本地 path patch 是为了别人 clone 本仓库能原样构建；上游发一版 rgpui-term
-  之后这三行整体换回版本号。
+  **发布依赖**：修复在 rgpui 仓库的 `feat/1.9.0` 分支上（`rgpui-markdown` 也在同一源，
+  供内置文档查看器用）。`ruterm/Cargo.toml` 用 git 源把 rgpui / rgpui-platform /
+  rgpui-term / rgpui-markdown 一起指到 `branch = "feat/1.9.0"`
+  （`Cargo.lock` 锁在 `380be96`，上游有新提交时 `cargo update -p rgpui-term` 跟进）——
+  不能只换其中一个：rgpui 家族在 workspace 内是 path 依赖，只换一个会出现两份 rgpui
+  类型、`Global` / `EventEmitter` 全部对不上。上游发正式版后这几行整体换回版本号。
 
 
 ## P2 · 远期（大工程）
@@ -321,8 +319,9 @@
     元素树构造等界面侧胶水代码同档受益。依赖的 `opt-level = 2` 仍然保留：IronRDP 每收到
     一个更新包都整帧转换一次像素，未优化的依赖里一包 20ms+，debug 构建首屏会从上往下慢慢刷出来。
   - **限制**：未开 `sound` / `rdpdr` 特性，RDP 没有音频与 RDPDR 文件重定向（文件互传走剪贴板文件流，
-    见下一条）；只走 CredSSP（NLA），不支持关掉 NLA 的旧服务器；服务器证书不校验
-    （IronRDP 默认 TLS 后端 `danger_accept_invalid_certs`，CredSSP 仍做凭据认证）。
+    见下一条）；安全协商按 `Negotiated`（TLS + CredSSP/NLA）→ `TlsOnly`（纯 SSL，
+    对应默认安装的 xrdp）两档自动重试，不带 NLA 的旧服务器也能连；
+    服务器证书不校验（IronRDP 默认 TLS 后端 `danger_accept_invalid_certs`，CredSSP 仍做凭据认证）。
   - **验证**：`cargo test` 116 项全绿（含扫描码映射、局域网解析与 BGRA 发布单测）；**RDP 实机连接待复核**——开发期间
     用户在用电脑，未启动 ruterm 窗口，下次开机补一次真实 Windows 主机的连接、键盘、鼠标、剪贴板与断开截图。
 - [x] **远程桌面：已保存主机直连** — `S` — 已完成（界面待实机复核）

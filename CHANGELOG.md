@@ -10,6 +10,7 @@
 
 ### 新增
 
+- 远程桌面（RDP / VNC）连接失败时，卡片按错误类型直接给出**服务端修复建议**：连接被拒绝提示确认 3389 / 5900 监听、RC4 协商失败与 TLS 握手被重置提示 `sudo adduser xrdp ssl-cert && sudo systemctl restart xrdp`，命令可一键复制。没有高置信度匹配时只显示原始错误链，不用可能误导的建议淹没真实原因；配合「查看排障文档」按钮形成从快速修复到完整指南的闭环。
 - 新增三种连接方式（[issue #3](https://github.com/launcher-rs/ruterm/issues/3)，对齐 MobaXterm 的会话能力）：
   - **串口**：直连本地设备（`COM3` / `/dev/ttyUSB0`）当终端用，波特率 / 数据位 / 校验位 / 停止位 / 流控可选，默认 115200 8-N-1；打开即拉高 DTR / RTS，行为与 PuTTY / MobaXterm 一致。
   - **裸 TCP**：与任意 `host:port` 之间的原始字节双向搬运（PuTTY 的 "Raw" 会话），用于串口服务器、预留端口服务与手动调试协议。

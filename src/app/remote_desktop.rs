@@ -2901,85 +2901,133 @@ impl RuTermApp {
         let copy_message = message.clone();
         // 供「查看排障文档」按钮按协议定位（Protocol 是 Copy 枚举）。
         let protocol = desktop.protocol;
+        // 诊断要在 message 被移进元素树之前做（只读借用）。
+        let hint = diagnose_failure(protocol, &message);
+
+        // 卡片主体。提示框按错误类型条件插入，故先构造成可继续追加 child 的变量。
+        let mut card = v_flex()
+            .w(px(440.0))
+            .gap_3()
+            .p_4()
+            .rounded(px(8.0))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.danger)
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(rgpui::FontWeight(600.0))
+                    .child(tr!(cx, "远程桌面已断开")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(host_port(&desktop.host, desktop.port)),
+            )
+            .child(div().text_xs().child(message));
+
+        // 按错误类型给出可操作建议：把「该改服务器什么」摆在失败现场，
+        // 用户不必再翻排障文档找对应章节；没有高置信度匹配时不塞误导建议。
+        if let Some(hint) = hint {
+            let mut tip = v_flex()
+                .gap_1()
+                .p_3()
+                .rounded(px(6.0))
+                .bg(pal.card_bg)
+                .border_1()
+                .border_color(pal.link)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(rgpui::FontWeight(600.0))
+                        .text_color(pal.link)
+                        .child(tr!(cx, "排查建议")),
+                )
+                .child(div().text_xs().child(hint.advice(cx)));
+            if let Some(cmd) = hint.command() {
+                let command = cmd.to_owned();
+                let copy_command = cmd.to_owned();
+                tip = tip.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(pal.muted).child(command))
+                        .child(
+                            Button::new(SharedString::from(format!("rd-copy-cmd-{id}")))
+                                .label(tr!(cx, "复制命令"))
+                                .ghost()
+                                .compact()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_command.clone(),
+                                    ));
+                                    this.status = tr!(cx, "修复命令已复制到剪贴板");
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            card = card.child(tip);
+        }
+
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
-            .child(
-                v_flex()
-                    .w(px(440.0))
-                    .gap_3()
-                    .p_4()
-                    .rounded(px(8.0))
-                    .bg(pal.card_bg)
-                    .border_1()
-                    .border_color(pal.danger)
+            .child(card.child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
                     .child(
-                        div()
-                            .text_base()
-                            .font_weight(rgpui::FontWeight(600.0))
-                            .child(tr!(cx, "远程桌面已断开")),
+                        Button::new(SharedString::from(format!("rd-copy-error-{id}")))
+                            .label(tr!(cx, "复制错误"))
+                            .ghost()
+                            .compact()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_message.to_string(),
+                                ));
+                                this.status = tr!(cx, "错误已复制到剪贴板");
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(host_port(&desktop.host, desktop.port)),
+                        Button::new(SharedString::from(format!("rd-docs-{id}")))
+                            .label(tr!(cx, "查看排障文档"))
+                            .ghost()
+                            .compact()
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                // 按失败连接的协议定位到对应排障指南（RDP / VNC）。
+                                let index = super::docs_view::troubleshooting_index(protocol);
+                                if let Err(err) =
+                                    super::docs_view::open_docs_window(cx, index)
+                                {
+                                    eprintln!("打开排障文档失败: {err}");
+                                }
+                            })),
                     )
-                    .child(div().text_xs().child(message))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .justify_end()
-                            .child(
-                                Button::new(SharedString::from(format!("rd-copy-error-{id}")))
-                                    .label(tr!(cx, "复制错误"))
-                                    .ghost()
-                                    .compact()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_message.to_string(),
-                                        ));
-                                        this.status = tr!(cx, "错误已复制到剪贴板");
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("rd-docs-{id}")))
-                                    .label(tr!(cx, "查看排障文档"))
-                                    .ghost()
-                                    .compact()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        // 按失败连接的协议定位到对应排障指南（RDP / VNC）。
-                                        let index = super::docs_view::troubleshooting_index(protocol);
-                                        if let Err(err) =
-                                            super::docs_view::open_docs_window(cx, index)
-                                        {
-                                            eprintln!("打开排障文档失败: {err}");
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("rd-edit-form-{id}")))
-                                    .label(tr!(cx, "修改参数"))
-                                    .secondary()
-                                    .outline()
-                                    .compact()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_desktop_form(id, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("rd-retry-{id}")))
-                                    .label(tr!(cx, "重试"))
-                                    .primary()
-                                    .compact()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.retry_desktop(id, cx);
-                                    })),
-                            ),
+                        Button::new(SharedString::from(format!("rd-edit-form-{id}")))
+                            .label(tr!(cx, "修改参数"))
+                            .secondary()
+                            .outline()
+                            .compact()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_desktop_form(id, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("rd-retry-{id}")))
+                            .label(tr!(cx, "重试"))
+                            .primary()
+                            .compact()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.retry_desktop(id, cx);
+                            })),
                     ),
-            )
+            ))
             .into_any_element()
     }
 
@@ -3120,6 +3168,86 @@ fn friendly_disconnect_reason(reason: &str) -> SharedString {
         other => other,
     };
     SharedString::from(friendly.to_string())
+}
+
+/// 连接失败时按错误串推断出的可操作建议。
+///
+/// 只认高置信度的常见错误：错误建议比没建议更误导，所以宁可漏判也不误判。
+/// 真实错误链里可能各档原因都在，按「最具体、最可操作」优先匹配。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FailureHint {
+    /// 连接被拒绝：服务端没启动或端口填错。
+    Refused,
+    /// 网络不可达 / 超时：IP 错、不同网段、防火墙拦截。
+    Unreachable,
+    /// RDP 协商失败（服务端只要 RC4）：xrdp TLS 私钥读不到而降级。
+    RdpSecuritySettings,
+    /// RDP TLS 握手被重置：同样多因 TLS 私钥不可读。
+    RdpTlsReset,
+    /// VNC 认证失败：VNC 密码不是系统账号密码。
+    VncAuth,
+}
+
+impl FailureHint {
+    /// 走 `tr!` 字面量，i18n 完整性测试自动覆盖每一条文案。
+    fn advice(self, cx: &App) -> SharedString {
+        match self {
+            Self::Refused => tr!(cx, "连接被拒绝。服务端可能没开机、没启动远程桌面服务，或端口填错。在服务端执行下面命令确认监听端口（RDP 默认 3389，VNC 默认 5900）。"),
+            Self::Unreachable => tr!(cx, "网络不可达或连接超时。检查 IP 是否填对、是否同一网段，以及防火墙是否放行端口。"),
+            Self::RdpSecuritySettings => tr!(cx, "服务端要求旧的 RC4 加密，当前客户端按设计不支持。常见原因是 xrdp 读不到 TLS 私钥而静默降级——在服务端执行下面命令修复后重试。"),
+            Self::RdpTlsReset => tr!(cx, "TLS 握手被服务端重置，多半是 xrdp 的 TLS 私钥不可读。在服务端执行下面命令修复后重试。"),
+            Self::VncAuth => tr!(cx, "认证失败。VNC 密码是 vncserver 单独设置的，不是 Linux 系统账号密码；忘了可在服务端用 vncpasswd 重设。"),
+        }
+    }
+
+    /// 一键复制到服务端执行的修复命令；纯证书类问题以外都给一条可核对的命令。
+    fn command(self) -> Option<&'static str> {
+        match self {
+            Self::Refused => Some("sudo ss -tlnp | grep -E '3389|5900'"),
+            Self::Unreachable => Some("sudo ufw status"),
+            Self::RdpSecuritySettings | Self::RdpTlsReset => {
+                Some("sudo adduser xrdp ssl-cert && sudo systemctl restart xrdp")
+            }
+            Self::VncAuth => None,
+        }
+    }
+}
+
+/// 从失败信息里推断服务端修复建议。返回 `None` 表示没有高置信度匹配，
+/// 失败卡片就只显示原始错误链，不塞可能误导的建议。
+fn diagnose_failure(protocol: Protocol, message: &str) -> Option<FailureHint> {
+    let text = message.to_lowercase();
+    match protocol {
+        Protocol::Rdp => {
+            // 顺序即优先级：完整错误链里可能同时含多条，先给最可操作的。
+            if text.contains("satisfy server security settings") || text.contains("security settings") {
+                Some(FailureHint::RdpSecuritySettings)
+            } else if text.contains("tls upgrade") || text.contains("10054") {
+                Some(FailureHint::RdpTlsReset)
+            } else if text.contains("refused") || text.contains("10061") || text.contains("连接被拒绝") {
+                Some(FailureHint::Refused)
+            } else if text.contains("unreachable")
+                || text.contains("timed out")
+                || text.contains("超时")
+                || text.contains("10060")
+            {
+                Some(FailureHint::Unreachable)
+            } else {
+                None
+            }
+        }
+        Protocol::Vnc => {
+            if text.contains("认证失败") || text.contains("要求 vnc 密码") {
+                Some(FailureHint::VncAuth)
+            } else if text.contains("refused") || text.contains("10061") || text.contains("连接被拒绝") {
+                Some(FailureHint::Refused)
+            } else if text.contains("unreachable") || text.contains("timed out") || text.contains("超时") {
+                Some(FailureHint::Unreachable)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// 桌面密码的进程内缓存键：账号 + 地址 + 端口，换账号不会误用旧密码。
@@ -3297,6 +3425,63 @@ mod tests {
             friendly_disconnect_reason("CredSSP: STATUS_LOGON_FAILURE").to_string(),
             "CredSSP: STATUS_LOGON_FAILURE"
         );
+    }
+
+    #[test]
+    fn failure_hint_matches_only_actionable_errors() {
+        // RDP：按优先级给出最可操作的建议。
+        assert_eq!(
+            diagnose_failure(
+                Protocol::Rdp,
+                "[can't satisfy server security settings] general error"
+            ),
+            Some(FailureHint::RdpSecuritySettings)
+        );
+        assert_eq!(
+            diagnose_failure(
+                Protocol::Rdp,
+                "[TLS upgrade] custom error, caused by: 远程主机强迫关闭了一个现有的连接。 (os error 10054)"
+            ),
+            Some(FailureHint::RdpTlsReset)
+        );
+        assert_eq!(
+            diagnose_failure(Protocol::Rdp, "Connection refused (os error 111)"),
+            Some(FailureHint::Refused)
+        );
+        assert_eq!(
+            diagnose_failure(Protocol::Rdp, "Network is unreachable (os error 101)"),
+            Some(FailureHint::Unreachable)
+        );
+        // VNC。
+        assert_eq!(
+            diagnose_failure(Protocol::Vnc, "认证失败：too many attempts"),
+            Some(FailureHint::VncAuth)
+        );
+        assert_eq!(
+            diagnose_failure(Protocol::Vnc, "Connection refused"),
+            Some(FailureHint::Refused)
+        );
+        // 真实但不具体的错误链不塞建议——错误建议比没建议更误导。
+        assert_eq!(
+            diagnose_failure(Protocol::Rdp, "CredSSP: STATUS_LOGON_FAILURE"),
+            None
+        );
+        assert_eq!(diagnose_failure(Protocol::Vnc, "connection reset"), None);
+    }
+
+    #[test]
+    fn failure_hint_exposes_copyable_server_commands() {
+        assert_eq!(
+            FailureHint::RdpSecuritySettings.command(),
+            Some("sudo adduser xrdp ssl-cert && sudo systemctl restart xrdp")
+        );
+        assert_eq!(
+            FailureHint::RdpTlsReset.command(),
+            FailureHint::RdpSecuritySettings.command()
+        );
+        assert!(FailureHint::Refused.command().is_some());
+        assert!(FailureHint::Unreachable.command().is_some());
+        assert_eq!(FailureHint::VncAuth.command(), None);
     }
 
     #[test]
