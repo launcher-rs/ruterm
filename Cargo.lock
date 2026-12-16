@@ -933,7 +933,7 @@ dependencies = [
  "lazy_static",
  "lazycell",
  "log",
- "prettyplease 0.2.37",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -953,7 +953,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.3.0",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -1482,7 +1482,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.2.3",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -2490,7 +2490,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3002,6 +3002,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "getopts"
+version = "0.2.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfe4fbac503b8d1f88e6676011885f34b7174f46e59956bba534ba83abded4df"
+dependencies = [
+ "unicode-width 0.2.3",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3105,7 +3114,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6467,16 +6476,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prettyplease"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
-dependencies = [
- "proc-macro2",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "primefield"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6557,7 +6556,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.12.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -6572,6 +6571,25 @@ dependencies = [
  "ar_archive_writer",
  "cc",
 ]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "getopts",
+ "memchr",
+ "pulldown-cmark-escape",
+ "unicase",
+]
+
+[[package]]
+name = "pulldown-cmark-escape"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 
 [[package]]
 name = "pxfm"
@@ -6648,7 +6666,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7052,7 +7070,7 @@ dependencies = [
 [[package]]
 name = "rgpui"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -7168,7 +7186,7 @@ dependencies = [
 [[package]]
 name = "rgpui-android"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -7193,7 +7211,7 @@ dependencies = [
 [[package]]
 name = "rgpui-dom"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "js-sys",
  "rgpui",
@@ -7246,7 +7264,7 @@ dependencies = [
 [[package]]
 name = "rgpui-linux"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -7293,7 +7311,7 @@ dependencies = [
 [[package]]
 name = "rgpui-macos"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7339,7 +7357,7 @@ dependencies = [
 [[package]]
 name = "rgpui-macros"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -7348,9 +7366,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgpui-markdown"
+version = "1.9.0"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
+dependencies = [
+ "pulldown-cmark",
+ "rgpui",
+]
+
+[[package]]
 name = "rgpui-platform"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "console_error_panic_hook",
  "rgpui",
@@ -7364,7 +7391,7 @@ dependencies = [
 [[package]]
 name = "rgpui-term"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7381,7 +7408,7 @@ dependencies = [
 [[package]]
 name = "rgpui-web"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "anyhow",
  "futures",
@@ -7403,7 +7430,7 @@ dependencies = [
 [[package]]
 name = "rgpui-wgpu"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -7434,7 +7461,7 @@ dependencies = [
 [[package]]
 name = "rgpui-windows"
 version = "1.9.0"
-source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#590448537110e8ffddbf01018243a290d20aaf8e"
+source = "git+https://github.com/launcher-rs/rgpui.git?branch=feat%2F1.9.0#380be96afbfaeb0724457f1205c471c2c9dd0597"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -7733,7 +7760,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7746,7 +7773,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7815,7 +7842,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7863,6 +7890,7 @@ dependencies = [
  "reqwest",
  "rgpui",
  "rgpui-extra",
+ "rgpui-markdown",
  "rgpui-platform",
  "rgpui-term",
  "russh",
@@ -8978,10 +9006,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10549,7 +10577,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -2943,6 +2943,20 @@ impl RuTermApp {
                                     })),
                             )
                             .child(
+                                Button::new(SharedString::from(format!("rd-docs-{id}")))
+                                    .label(tr!(cx, "查看排障文档"))
+                                    .ghost()
+                                    .compact()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if let Err(err) = super::docs_view::open_docs_window(
+                                            cx,
+                                            super::docs_view::TROUBLESHOOTING_DOC_INDEX,
+                                        ) {
+                                            eprintln!("打开排障文档失败: {err}");
+                                        }
+                                    })),
+                            )
+                            .child(
                                 Button::new(SharedString::from(format!("rd-edit-form-{id}")))
                                     .label(tr!(cx, "修改参数"))
                                     .secondary()

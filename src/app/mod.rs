@@ -4,6 +4,7 @@
 mod appearance;
 mod completion;
 mod connect;
+mod docs_view;
 mod files;
 mod forwards;
 mod history_ops;

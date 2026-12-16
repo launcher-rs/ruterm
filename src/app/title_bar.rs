@@ -547,15 +547,39 @@ impl RuTermApp {
         // 帮助菜单：检查更新（手动触发，启动时不联网）+ 关于。
         // 快捷键已随各菜单项右侧显示，不再单列一份文字清单。
         let app = cx.entity();
-        let help_menu = move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+        let help_menu = move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
             let about = tr!(cx, "关于 RuTerm…");
             let check = tr!(cx, "检查更新…");
+            let docs = tr!(cx, "文档");
             let app_check = app.clone();
             let app_about = app.clone();
-            menu.item(PopupMenuItem::new(check).on_click(move |_, window, cx| {
+            let menu = menu.item(PopupMenuItem::new(check).on_click(move |_, window, cx| {
                 app_check.update(cx, |this, cx| this.check_for_updates(window, cx));
-            }))
-            .item(PopupMenuItem::new(about).on_click(move |_, _, cx| {
+            }));
+            // 「文档」子菜单：打开内置文档窗口（左侧竖排 tab + Markdown 渲染），
+            // 文档源码编译进二进制，离线可用、与程序版本一致。
+            let menu = menu.submenu_with_icon(
+                Some(IconName::Info.into()),
+                docs,
+                window,
+                cx,
+                move |menu, _, _| {
+                    let mut menu = menu;
+                    for (i, title) in super::docs_view::doc_titles().enumerate() {
+                        menu = menu.item(
+                            PopupMenuItem::new(SharedString::from(title)).on_click(
+                                move |_, _, cx| {
+                                    if let Err(err) = super::docs_view::open_docs_window(cx, i) {
+                                        eprintln!("打开文档窗口失败: {err}");
+                                    }
+                                },
+                            ),
+                        );
+                    }
+                    menu
+                },
+            );
+            menu.item(PopupMenuItem::new(about).on_click(move |_, _, cx| {
                 app_about.update(cx, |this, cx| {
                     this.about_open = true;
                     cx.notify();
