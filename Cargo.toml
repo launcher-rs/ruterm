@@ -71,14 +71,8 @@ rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0
 # 0.9，仅保留 Windows 后端，其余平台走 stub）。
 # picky / sspi 的历史补丁已随上游 7.0.0-rc.31 / 0.24 改用已发布依赖而废弃。
 ironrdp-cliprdr-native = { path = "vendor/cliprdr-native" }
-# 上游 ConfigBuilder 把 enable_standard_rdp_security 硬编码成「本机 named-pipe /
-# hv-socket 才开」，TCP 无法显式开启。Ubuntu/xrdp 读不到 TLS 私钥时会静默降级成
-# 不加密 RDP，只有请求 PROTOCOL_RDP 的客户端能连。本地副本只加了一个
-# with_standard_rdp_security(bool) 开关，不调用时行为与上游完全一致。
-ironrdp-client = { path = "vendor/ironrdp-client" }
-# 配套 client patch：放宽协商检查——客户端允许标准安全时，即便广告了 SSL|HYBRID，
-# 也接受服务端回落选 PROTOCOL_RDP（xrdp 私钥不可读时的静默降级）。开关关闭时同上游。
-ironrdp-connector = { path = "vendor/ironrdp-connector" }
+# ironrdp-client / ironrdp-connector 直接用 crates.io 上游版：默认安装的 xrdp 走
+# SSL/TLS-alone（issue #314），TLS/NLA 与纯 TLS 两档用上游 API 即可连，无需本地补丁。
 
 [target.'cfg(windows)'.dependencies]
 # 提取 shell 可执行文件的系统图标：Win32 取 HICON，png 编成 rgpui 能直接吃的字节。

@@ -428,7 +428,7 @@
 |---|---|---|---|---|---|
 | RustDesk | ✅ | ✅ | ★★★★★ | 无 | **不集成**：独立产品，自建 ID / 中继服务器 + 私有 P2P 协议，无法抽象成一条 `host:port` 记录；直接用官方客户端体验更好 |
 | NoMachine | ✅ | ✅ | ★★★★★ | 无 | **不集成**：NX 闭源商业协议，无公开实现可接入 |
-| xrdp（RDP） | ✅ | 可 | ★★★★☆ | **已支持** | 已完成；本轮修复默认 xrdp 协商（`Nego/TlsOnly/StandardOnly` 三档容错），见 `docs/docker-xrdp-repro.md` |
+| xrdp（RDP） | ✅ | 可 | ★★★★☆ | **已支持** | 已完成；本轮修复默认 xrdp 协商（`Nego/TlsOnly` 两档容错，均上游原生能力），见 `docs/docker-xrdp-repro.md` |
 | VNC | ✅ | 可 | ★★★☆☆ | **已支持** | 已完成（RFB 3.3/3.7/3.8，Raw/CopyRect/Hextile） |
 | SSH + X11 | ✅ | 可 | ★★☆☆☆ | SSH 已支持，X11 转发无 | **低优先级候选**：转发本身只是 SSH 的一个 channel（`x11-req`），但 Windows 端必须另装 VcXsrv / Xming 等 X server，否则窗口无处显示；与「内置 X server / XDMCP 不做」的边界不同（我们不内置，只转发到本机已有 server）。暂不排期 |
 

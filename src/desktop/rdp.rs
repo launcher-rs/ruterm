@@ -62,8 +62,9 @@ fn failure_chain(failures: &[(SecurityMode, String)], final_reason: &str) -> Str
 
 /// 连上服务器：建好客户端配置后把会话交给专用线程。
 pub async fn connect(config: Config) -> Result<Session> {
-    // 容错策略：按 TLS/NLA → 纯 TLS → 明文标准安全 的顺序逐档尝试。前一档首帧前
-    // 失败就自动换下一档，覆盖 Windows NLA、默认 xrdp、TLS 私钥坏掉的 xrdp 等场景。
+    // 容错策略：按 TLS/NLA → 纯 TLS 的顺序逐档尝试。前一档首帧前失败就自动换
+    // 下一档，覆盖 Windows NLA 与默认安装的 xrdp（协商选 SSL）。两档都用上游
+    // 原生 API，不依赖任何本地补丁。
     // 各档共用同一组通道，界面无感：重试期间不播报「已断开」，只有最终失败才推
     // Closed，且 Closed 的原因里带齐每档失败的真实原因。
     let mut attempts: Vec<(SecurityMode, ironrdp::client::config::Config)> = Vec::new();
@@ -162,27 +163,23 @@ pub async fn connect(config: Config) -> Result<Session> {
 /// 连接的安全档位。按容错顺序逐档尝试：前一档首帧前失败就换下一档。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SecurityMode {
-    /// TLS + CredSSP/NLA，同时允许服务端回落 STANDARD（与之前行为一致）。
-    /// 能连支持 NLA 的 Windows，也能连默认安装的 xrdp（协商选 SSL）。
+    /// TLS + CredSSP/NLA。能连支持 NLA 的 Windows，也能连默认安装的 xrdp
+    /// （默认 xrdp 在协商阶段选 SSL/TLS-alone，见官方 issue #314）。
     Negotiated,
     /// 只广告 SSL、不带 HYBRID/NLA。对应官方 `ironrdp --security-protocol ssl`，
     /// 覆盖「带 NLA 位时 xrdp 尝试 NLA 失败并降级」的服务端（issue #314）。
     TlsOnly,
-    /// 只请求 PROTOCOL_RDP 标准安全（明文），用于 TLS 私钥坏掉的 xrdp。
-    /// 仅在可信网络使用：明文传输、不校验服务端身份。
-    StandardOnly,
 }
 
 impl SecurityMode {
-    /// 容错尝试顺序：最强 → 纯 TLS → 明文兜底。
-    const ALL: [Self; 3] = [Self::Negotiated, Self::TlsOnly, Self::StandardOnly];
+    /// 容错尝试顺序：最强 → 纯 TLS。两档均为上游原生能力，无需 vendor 补丁。
+    const ALL: [Self; 2] = [Self::Negotiated, Self::TlsOnly];
 
     /// 展示给用户的档位名，用于失败链诊断。
     fn label(self) -> &'static str {
         match self {
             Self::Negotiated => "TLS/NLA",
             Self::TlsOnly => "纯 TLS",
-            Self::StandardOnly => "标准安全（明文）",
         }
     }
 }
@@ -215,13 +212,10 @@ fn build_client_config(
         // - Negotiated：TLS + CredSSP/NLA，让服务端挑最强档（Windows 走 HYBRID，
         //   默认 xrdp 走 SSL）；
         // - TlsOnly：只广告 SSL、不发 NLA 位，对应官方连 xrdp 的推荐模式
-        //   （issue #314：带 NLA 位时部分 xrdp 会协商失败并降级）；
-        // - StandardOnly：只请求 PROTOCOL_RDP 明文标准安全，兜底 TLS 完全不可用的
-        //   服务端。明文仅在可信网络使用。
+        //   （issue #314：带 NLA 位时部分 xrdp 会协商失败并降级）。
+        // 两档均使用上游 ConfigBuilder 原生 API，无本地 vendor 补丁。
         .with_credssp(credssp)
         .with_tls(tls)
-        // 三档都允许标准安全回落：默认 xrdp 在协商阶段选 STANDARD 时不会被拒。
-        .with_standard_rdp_security(true)
         // 与 mstsc / FreeRDP 的默认行为一致。CredSSP 下这个标志会被服务端忽略，
         // 但保留 false 可以避免以后改用其它认证方式时意外改变会话行为。
         .with_autologon(false)
@@ -598,14 +592,14 @@ enum Output {
 /// 判断首帧前的一次失败是否值得换安全档位重试。
 ///
 /// 容错优先：只要还没出首帧（握手/协商/认证都还没走完），就尽量换下一档再试，
-/// 因为不同档位（TLS/NLA → 纯 TLS → 明文）走的服务端路径差异很大，一档失败另一
-/// 档往往能成。只有两类不重试：
+/// 因为两档（TLS/NLA → 纯 TLS）走的服务端路径差异很大，一档失败另一档往往能成。
+/// 只有两类不重试：
 ///  1. 首帧已出（`announced`）：握手早已通过，之后断开是会话中问题，换档无意义；
 ///  2. 网络层致命错误（连接被拒、主机不可达、超时等）：换任何档位都一样连不上，
 ///     重试只会拖长用户等待，不如直接把完整错误报出来。
 ///
-/// 注意「can't satisfy server security settings」这类协商失败**要**重试——它正是
-/// 明文兜底档要救的场景（服务端要求 RC4 时换档也救不了，但会让错误链更完整）。
+/// 注意「can't satisfy server security settings」这类协商失败**要**重试——纯 TLS
+/// 档走的是另一条协商路径，常能救回；即便救不回也让错误链更完整。
 fn is_retryable_failure(reason: &str, announced: bool) -> bool {
     if announced {
         return false;
@@ -1106,42 +1100,13 @@ mod tests {
         let connector = client.connector();
         assert!(connector.enable_tls, "必须广告 TLS 才能连没有 NLA 的 xrdp");
         assert!(connector.enable_credssp, "支持 NLA 的 Windows 服务端仍应走 CredSSP");
-        // xrdp 把 negotiate 静默降级成 STANDARD 时，允许回落才连得上（vendor patch）。
-        assert!(
-            connector.enable_standard_rdp_security,
-            "必须允许回落到标准 RDP 安全，否则只给 STANDARD 的 xrdp 会被拒"
-        );
-    }
-
-    #[test]
-    fn fallback_config_uses_standard_security_only() {
-        // 回落档：TLS 私钥坏掉的 xrdp 在 SSL 握手时 RST，改用只请求 PROTOCOL_RDP
-        // 的标准安全重连。此时不能广告 TLS/CredSSP，否则服务端又会选中 SSL。
-        let config = Config {
-            protocol: crate::desktop::Protocol::Rdp,
-            host: "127.0.0.1".to_owned(),
-            port: 3389,
-            password: None,
-            shared: false,
-            username: Some("tester".to_owned()),
-            domain: None,
-            size: (1280, 800),
-        };
-        let client =
-            build_client_config(&config, SecurityMode::StandardOnly).expect("回落配置有效");
-        let connector = client.connector();
-        assert!(!connector.enable_tls, "回落档不能广告 TLS");
-        assert!(!connector.enable_credssp, "回落档不能广告 CredSSP");
-        assert!(
-            connector.enable_standard_rdp_security,
-            "回落档必须走标准 RDP 安全"
-        );
+        // 默认安装的 xrdp 在协商阶段选 SSL/TLS-alone（issue #314），广告 TLS 即可连上，
+        // 无需请求明文标准安全。
     }
 
     #[test]
     fn tls_only_config_advertises_ssl_without_credssp() {
-        // 纯 TLS 档（issue #314 推荐的连 xrdp 模式）：广告 SSL、不发 NLA 位，
-        // 但仍允许标准安全兜底。
+        // 纯 TLS 档（issue #314 推荐的连 xrdp 模式）：广告 SSL、不发 NLA 位。
         let config = Config {
             protocol: crate::desktop::Protocol::Rdp,
             host: "127.0.0.1".to_owned(),
@@ -1156,10 +1121,6 @@ mod tests {
         let connector = client.connector();
         assert!(connector.enable_tls, "纯 TLS 档必须广告 SSL");
         assert!(!connector.enable_credssp, "纯 TLS 档不能带 NLA 位");
-        assert!(
-            connector.enable_standard_rdp_security,
-            "纯 TLS 档仍允许标准安全兜底"
-        );
     }
 
     #[test]
@@ -1169,7 +1130,7 @@ mod tests {
         let tls = "[TLS upgrade] custom error, caused by: 远程主机强迫关闭了一个现有的连接。 (os error 10054)";
         assert!(is_retryable_failure(tls, false));
         assert!(!is_retryable_failure(tls, true));
-        // 协商层面的失败：换档有救（明文兜底档走的就是不同路径）。
+        // 协商层面的失败：换档有救（纯 TLS 档走的是另一条协商路径）。
         assert!(is_retryable_failure("[can't satisfy server security settings] general error", false));
         assert!(is_retryable_failure("HYBRID_REQUIRED_BY_SERVER", false));
         // 网络层致命错误：换档位救不了。

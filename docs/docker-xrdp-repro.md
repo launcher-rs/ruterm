@@ -245,7 +245,7 @@ cargo run --example screenshot --features "session,connector,graphics,native-tls
   --tls-enabled true --credssp-enabled false
 ```
 
-- 官方示例能连 → RuTerm 的 vendor patch / 配置有问题，对症修。
+- 官方示例能连 → RuTerm 的安全档位 / 协商配置有问题，对症修。
 - 官方示例也失败 → 服务端 / 网络环境问题。
 
 ---
