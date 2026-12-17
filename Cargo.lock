@@ -4076,8 +4076,6 @@ dependencies = [
 [[package]]
 name = "ironrdp-cliprdr"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7a3fa4ece68f64d5cfcd659c1038351133f5cf5f06176aa1225d8db1d2c0748"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",

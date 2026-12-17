@@ -70,9 +70,17 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 # IronRDP 0.18 原生后端已自带 Windows 文件剪贴板，但会话授权（多标签只让当前
 # 会话碰系统剪贴板）与拖放上传进度是 RuTerm 专有功能，仍走本地副本（基于上游
-# 0.9，仅保留 Windows 后端，其余平台走 stub）。
+# 0.9，仅保留 Windows 后端，其余平台走 stub）。本地副本还把 CLIPRDR→剪贴板线程的
+# 事件通道由有界（8）改为无界：发送方是 RDP 会话线程，而剪贴板线程会阻塞在
+# OpenClipboard / wait_for_answer，有界队列满时的同步 send 会反压卡住会话线程。
+# 剪贴板事件量极小，无界不会堆积内存。
 # picky / sspi 的历史补丁已随上游 7.0.0-rc.31 / 0.24 改用已发布依赖而废弃。
 ironrdp-cliprdr-native = { path = "vendor/cliprdr-native" }
+# IronRDP 0.18 钉住的 cliprdr 0.9.1 把「未知 clipDataId 的 FileContentsRequest」
+# 从 0.7 的「回退到当前文件列表」改成「直接失败」（issue #2267）。Windows RDP
+# 客户端粘贴文件时带的 clipDataId 常常没有对应的 Lock PDU，导致远端报「未指定的
+# 错误」、上传进度卡在 0B。本地副本仅把这一处恢复成 0.7 的回退行为；无其他改动。
+ironrdp-cliprdr = { path = "vendor/cliprdr" }
 # ironrdp-client / ironrdp-connector 直接用 crates.io 上游版：默认安装的 xrdp 走
 # SSL/TLS-alone（issue #314），TLS/NLA 与纯 TLS 两档用上游 API 即可连，无需本地补丁。
 

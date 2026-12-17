@@ -36,7 +36,11 @@ use self::clipboard_impl::{ClipboardWindowState, WinClipboardImpl, clipboard_sub
 use self::cliprdr_backend::WinCliprdrBackend;
 use self::shared::ClipboardShared;
 
-const BACKEND_CHANNEL_SIZE: usize = 8;
+// 剪贴板后端事件通道必须无界：`send_event` 跑在 RDP 会话线程上，而接收端
+// （剪贴板线程）会阻塞在 OpenClipboard / wait_for_answer（最长 10s）等 PDU
+// 应答。有界通道一旦填满，会话线程的 `send()` 同步阻塞，RdpClient::run
+// 停摆、不再产帧，界面就冻结在最后一帧。多会话同时争抢系统剪贴板时更容易
+// 触发。剪贴板事件量极小（每次粘贴/格式协商数条），无界不会堆积内存。
 const WM_CLIPRDR_BACKEND_EVENT: u32 = WM_USER;
 
 pub type WinCliprdrResult<T> = Result<T, WinCliprdrError>;
@@ -185,7 +189,7 @@ pub(crate) enum BackendEvent {
 /// [`ClipboardMessage::SendFileContentsResponse`]: ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsResponse
 pub struct WinClipboard {
     window: HWND,
-    backend_tx: mpsc_sync::SyncSender<BackendEvent>,
+    backend_tx: mpsc_sync::Sender<BackendEvent>,
     file_transfer: bool,
     shared: Arc<ClipboardShared>,
     /// 剪贴板窗口所在线程：Drop 向它投递 `WM_QUIT`，由它自己收尾。
@@ -197,7 +201,7 @@ pub struct WinClipboard {
 /// 句柄以整数传递：`HWND` 本身不是 `Send`，而窗口只属于工作线程，父线程只拿它投消息。
 struct ClipboardThreadStart {
     window: isize,
-    backend_tx: mpsc_sync::SyncSender<BackendEvent>,
+    backend_tx: mpsc_sync::Sender<BackendEvent>,
     thread_id: u32,
 }
 
@@ -344,7 +348,7 @@ fn setup_window(
     shared: Arc<ClipboardShared>,
     file_transfer: bool,
     ole_available: bool,
-) -> WinCliprdrResult<(HWND, Rc<ClipboardWindowState>, mpsc_sync::SyncSender<BackendEvent>)> {
+) -> WinCliprdrResult<(HWND, Rc<ClipboardWindowState>, mpsc_sync::Sender<BackendEvent>)> {
     extern "system" fn wndproc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // SAFETY: default handler
         unsafe { DefWindowProcA(window, message, wparam, lparam) }
@@ -400,7 +404,8 @@ fn setup_window(
     // SAFETY: `window` is a valid window handle
     unsafe { AddClipboardFormatListener(window)? };
 
-    let (backend_tx, backend_rx) = mpsc_sync::sync_channel(BACKEND_CHANNEL_SIZE);
+    // 无界通道：发送方是 RDP 会话线程，绝不能被剪贴板线程的阻塞反过来卡住。
+    let (backend_tx, backend_rx) = mpsc_sync::channel();
 
     let state = Rc::new(ClipboardWindowState::new(WinClipboardImpl::new(
         window,
@@ -431,7 +436,7 @@ fn setup_window(
 
 /// Windows-specific clipboard backend factory
 struct WinCliprdrBackendFactory {
-    tx: mpsc_sync::SyncSender<BackendEvent>,
+    tx: mpsc_sync::Sender<BackendEvent>,
     window: HWND,
     file_transfer: bool,
     shared: Arc<ClipboardShared>,

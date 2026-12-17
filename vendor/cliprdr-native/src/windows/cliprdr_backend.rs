@@ -14,7 +14,7 @@ use crate::windows::{BackendEvent, WM_CLIPRDR_BACKEND_EVENT};
 
 #[derive(Debug)]
 pub(crate) struct WinCliprdrBackend {
-    backend_event_tx: mpsc_sync::SyncSender<BackendEvent>,
+    backend_event_tx: mpsc_sync::Sender<BackendEvent>,
     window: HWND,
     file_transfer: bool,
     shared: Arc<ClipboardShared>,
@@ -28,7 +28,7 @@ impl_as_any!(WinCliprdrBackend);
 impl WinCliprdrBackend {
     pub(crate) fn new(
         window: HWND,
-        backend_event_tx: mpsc_sync::SyncSender<BackendEvent>,
+        backend_event_tx: mpsc_sync::Sender<BackendEvent>,
         file_transfer: bool,
         shared: Arc<ClipboardShared>,
     ) -> Self {
