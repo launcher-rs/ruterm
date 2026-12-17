@@ -44,6 +44,10 @@ const DOCS: &[DocEntry] = &[
         source: include_str!("../../docs/docker-xrdp-repro.md"),
     },
     DocEntry {
+        title: "Docker 全协议测试环境",
+        source: include_str!("../../docs/docker-protocol-lab.md"),
+    },
+    DocEntry {
         title: "协议手测指南",
         source: include_str!("../../docs/testing-protocols.md"),
     },

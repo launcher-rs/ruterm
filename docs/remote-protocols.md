@@ -241,3 +241,4 @@ Test-NetConnection 192.168.1.10 -Port 22
 - 《SSH X11 转发指南》：在 SSH 上跑远程图形程序。
 - 《Docker + xrdp 复现手册》：不改动真实机器、用 Docker 起一个可正常连接的 RDP 参考环境。
 - 《协议手测指南》：串口 / TCP / WS 的回显服务脚本与验证清单。
+- 《Docker 全协议测试环境》：一个容器同时跑 SSH / VNC / TCP / WS / ttyd / GoTTY / 串口桥，一键复现。
