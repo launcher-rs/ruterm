@@ -171,21 +171,13 @@ fn main() {
         // 非敏感 theme.txt 镜像起窗，避免解锁前后切换主题。
         let store = SessionStore::new(&mode);
         let settings = store.load_settings();
-        let dark = store.load_theme();
+        let ui_theme = store.load_theme_name();
         // 托盘必须在建窗前决定：关闭时窗口直接退出，不留下后台进程。
         TRAY_ENABLED.store(settings.tray, std::sync::atomic::Ordering::Relaxed);
         // 语言管理器同样必须在开窗前装好：首帧的标题栏菜单、侧栏与状态栏就要取词。
         // 读的是 locale.txt 镜像（不是 settings.json，见 SessionStore::locale_path）。
         i18n::install(&store.load_language(), cx);
-        rgpui::theme::Theme::change(
-            if dark {
-                rgpui::theme::ThemeMode::Dark
-            } else {
-                rgpui::theme::ThemeMode::Light
-            },
-            None,
-            cx,
-        );
+        app::apply_ui_theme_name(&ui_theme, None, cx);
         rgpui::input_ui::init(cx);
         // 弹窗菜单的键位（Esc 关闭、方向键选择、回车确认）：不初始化时右键菜单
         // 只能用鼠标点，键盘完全关不掉。

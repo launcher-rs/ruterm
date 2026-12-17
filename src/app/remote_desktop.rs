@@ -1385,6 +1385,10 @@ impl RuTermApp {
         if save_secret {
             store_desktop_secret(self.vault.clone(), saved_host, &connected_password, cx);
         }
+        // 与终端会话一致：首帧前不算连上，真正可用后再记入最近连接。
+        if let Some(host_id) = saved_host {
+            self.record_recent_host(host_id, cx);
+        }
         self.status = tr!(cx, "已连接远程桌面，点击画面捕获键盘");
         self.sync_tray(cx);
         cx.notify();

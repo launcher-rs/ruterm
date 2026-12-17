@@ -1,6 +1,7 @@
 //! //! 自绘标题栏：窗口控制按钮、品牌段、多级菜单（会话 / 凭据 / 外观 / 帮助）。
 
 use rgpui::prelude::*;
+use rgpui::theme::ThemeRegistry;
 use rgpui::title_bar::TITLE_BAR_HEIGHT;
 use rgpui::{
     AnyElement, Button, ButtonVariants, Context, DropdownMenu, FontWeight, Hsla, Icon, IconName,
@@ -14,8 +15,8 @@ use crate::MacroManager as OpenMacroManager;
 use crate::tr;
 use crate::{
     BroadcastCommand, CloseSplit, CloseTab, FindInTerminal, LockVault, NewHost, NewLocalTerminal,
-    NewRemoteDesktop, NextTab, OpenForward, OpenSettings, PrevTab, SplitDown, SplitRight,
-    ToggleFilePanel, ToggleLocalPanel, ToggleSidebar, ToggleSyncInput, ToggleTheme,
+    NextTab, OpenForward, OpenSettings, PrevTab, SplitDown, SplitRight,
+    ToggleFilePanel, ToggleLocalPanel, ToggleSidebar, ToggleSyncInput,
 };
 
 use super::*;
@@ -201,7 +202,6 @@ impl RuTermApp {
         let close_hover_bg = cx.theme().danger;
         let close_active_bg = cx.theme().danger_active;
         let close_hover_fg = cx.theme().danger_foreground;
-        let dark = cx.theme().is_dark();
         let maximized = window.is_maximized();
         // 只有口令档（已设置主密码）才有"锁定/解锁"概念，keyring 档免密无锁可上。
         // 读内存缓存而非 unlock.txt：这是每帧执行的渲染路径，不做磁盘 IO。
@@ -303,7 +303,6 @@ impl RuTermApp {
             }
             let menu = menu
                 .item(PopupMenuItem::new(tr!(cx, "本地终端…")).action(Box::new(NewLocalTerminal)))
-                .item(PopupMenuItem::new(tr!(cx, "远程桌面…")).action(Box::new(NewRemoteDesktop)))
                 .item(PopupMenuItem::new(tr!(cx, "局域网发现…")).on_click({
                     let entity = menu_entity.clone();
                     move |_, _, cx| {
@@ -475,38 +474,62 @@ impl RuTermApp {
                 .item(PopupMenuItem::new(vault_state.clone()).disabled(true))
         };
 
-        // 外观菜单：明暗二选一（当前项打勾）+ 语言二选一，外加设置面板的
-        // 外观 / 状态栏 / 终端分页。语言项显示各语言自署名，不跟着翻译。
-        let to_dark = entity.clone();
-        let to_light = entity.clone();
+        // 外观菜单：主题子菜单（默认明暗 + 全部内置/自定义主题，当前项打勾）
+        // + 语言二选一，外加设置面板的外观 / 状态栏 / 终端分页。
+        // 语言项显示各语言自署名，不跟着翻译；菜单项过多，主题列表可滚动。
         let appearance = entity.clone();
         let status = entity.clone();
         let terminal = entity.clone();
+        let theme_entity = entity.clone();
         let locale = crate::i18n::current_locale(cx);
         let appearance_menu =
-            move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
-                let to_dark = to_dark.clone();
-                let to_light = to_light.clone();
+            move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
                 let appearance = appearance.clone();
                 let status = status.clone();
                 let terminal = terminal.clone();
+                let theme_entity = theme_entity.clone();
                 let menu = menu
-                    .item(
-                        PopupMenuItem::new(tr!(cx, "暗色主题"))
-                            .checked(dark)
-                            .on_click(move |_, window, cx| {
-                                to_dark.update(cx, |this, cx| this.apply_theme(true, window, cx));
-                            }),
+                    .submenu(
+                        tr!(cx, "主题"),
+                        window,
+                        cx,
+                        move |menu, _window, cx| {
+                            let entity = theme_entity.clone();
+                            let current = appearance::ui_theme_key(cx);
+                            let themes: Vec<(SharedString, String)> = ThemeRegistry::global(cx)
+                                .sorted_themes()
+                                .into_iter()
+                                .map(|config| {
+                                    let key = match config.name.as_ref() {
+                                        "Default Light" => "light".to_string(),
+                                        "Default Dark" => "dark".to_string(),
+                                        other => other.to_string(),
+                                    };
+                                    (config.name.clone(), key)
+                                })
+                                .collect();
+                            let mut menu = menu.scrollable(true);
+                            for (name, key) in themes {
+                                let label: SharedString = match name.as_ref() {
+                                    "Default Light" => tr!(cx, "默认亮色"),
+                                    "Default Dark" => tr!(cx, "默认暗色"),
+                                    _ => name,
+                                };
+                                let checked = current == key;
+                                let entity = entity.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .checked(checked)
+                                        .on_click(move |_, window, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.set_ui_theme(&key, window, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        },
                     )
-                    .item(
-                        PopupMenuItem::new(tr!(cx, "亮色主题"))
-                            .checked(!dark)
-                            .on_click(move |_, window, cx| {
-                                to_light.update(cx, |this, cx| this.apply_theme(false, window, cx));
-                            }),
-                    )
-                    // 明暗二选一是"设为"，这条是"翻转"，与 Ctrl+T 同义，故挂 action 显示按键。
-                    .item(PopupMenuItem::new(tr!(cx, "切换明暗主题")).action(Box::new(ToggleTheme)))
                     .separator();
                 let menu = crate::i18n::LANGUAGES
                     .iter()

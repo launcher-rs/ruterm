@@ -156,13 +156,95 @@ pub enum SerialFlow {
     Hardware,
 }
 
-/// WebSocket 会话参数（普通 TCP 字段表达不了路径与 TLS）。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// WebSocket 对端类型：决定握手子协议与消息帧的编解码方式。
+///
+/// 同一套 ws:// 承载三种常见对端：自建 / websockify 的原始字节流、ttyd 网关、
+/// GoTTY 网关。`Auto` 在握手时同时带上 `tty` / `webtty` 子协议，按服务端回选的
+/// 子协议自动进入对应模式；服务端不支持子协议时退回原始字节。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WsMode {
+    /// 原始字节：帧内容原样收发（websockify / 自建 WS 后端）。
+    #[default]
+    Raw,
+    /// 自动识别：按握手响应里的子协议选 ttyd / GoTTY，否则按原始字节。
+    Auto,
+    /// ttyd（子协议 `tty`）：首条 JSON 初始化，输入 `0` 前缀、尺寸 `1` 前缀，
+    /// 服务端输出帧以 `0` 开头。
+    Ttyd,
+    /// GoTTY（子协议 `webtty`）：输入 `1` 前缀、尺寸 `3` 前缀，
+    /// 服务端输出帧以 `1` 开头且载荷是 base64。
+    Gotty,
+}
+
+impl WsMode {
+    /// 表单下拉展示用中文标签键（调用方经 `tr!` 取当前语言文案）。
+    pub fn label(self) -> &'static str {
+        match self {
+            WsMode::Auto => "自动识别",
+            WsMode::Raw => "原始字节",
+            WsMode::Ttyd => "ttyd",
+            WsMode::Gotty => "GoTTY",
+        }
+    }
+
+    /// 握手时请求的 WebSocket 子协议；空表示不请求。
+    pub fn subprotocol(self) -> Option<&'static str> {
+        match self {
+            WsMode::Raw => None,
+            WsMode::Auto => Some("tty, webtty"),
+            WsMode::Ttyd => Some("tty"),
+            WsMode::Gotty => Some("webtty"),
+        }
+    }
+}
+
+/// WebSocket 会话参数（普通 TCP 字段表达不了路径、TLS 与对端类型）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsParams {
-    /// URL 路径，空串或不含前导 `/` 时按 `/` 处理。
+    /// URL 路径，空串按对端类型取默认（原始字节 `/`，网关 `/ws`）。
+    #[serde(default)]
     pub path: String,
     /// true 走 wss://（TLS）。
+    #[serde(default)]
     pub tls: bool,
+    /// 对端类型（旧配置没有该字段时按原始字节处理，保持既有行为）。
+    #[serde(default)]
+    pub mode: WsMode,
+}
+
+impl Default for WsParams {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            tls: false,
+            mode: WsMode::Raw,
+        }
+    }
+}
+
+impl WsParams {
+    /// 实际使用的 URL 路径：空路径按对端类型给默认值（网关默认 `/ws`，
+    /// 原始字节与自动识别空路径时先试 `/ws`，失败再回退 `/` 由协议层处理）。
+    pub fn effective_path(&self) -> String {
+        let path = self.path.trim();
+        if !path.is_empty() {
+            return if path.starts_with('/') {
+                path.to_string()
+            } else {
+                format!("/{path}")
+            };
+        }
+        match self.mode {
+            WsMode::Raw => "/".to_string(),
+            WsMode::Auto | WsMode::Ttyd | WsMode::Gotty => "/ws".to_string(),
+        }
+    }
+
+    /// 路径是否留空（自动识别时用于决定是否回退尝试 `/`）。
+    pub fn has_explicit_path(&self) -> bool {
+        !self.path.trim().is_empty()
+    }
 }
 
 /// SSH 会话参数（host/port/user 这些 TCP 字段表达不了的转发开关）。
@@ -444,26 +526,32 @@ impl SessionStore {
         }
     }
 
-    /// 先读启动镜像；旧版本没有镜像时兼容 settings.json，默认暗色。
-    pub fn load_theme(&self) -> bool {
-        match std::fs::read_to_string(&self.theme_path) {
-            Ok(theme) if theme.trim() == "light" => false,
-            Ok(theme) if theme.trim() == "dark" => true,
-            _ => {
-                let legacy = std::fs::read_to_string(&self.settings_path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<Settings>(&text).ok());
-                let archived = self.settings_path.with_file_name("settings.json.migrated");
-                let settings = legacy.or_else(|| {
-                    std::fs::read_to_string(archived)
-                        .ok()
-                        .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
-                });
-                let dark = settings.is_none_or(|settings| settings.dark());
-                self.save_theme_mirror(dark);
-                dark
+    /// 先读启动镜像；值可以是旧版 `"light"` / `"dark"`，也可以是命名主题。
+    /// 没有镜像时兼容 settings.json，默认暗色。
+    pub fn load_theme_name(&self) -> String {
+        if let Ok(theme) = std::fs::read_to_string(&self.theme_path) {
+            let theme = theme.trim();
+            if !theme.is_empty() {
+                return theme.to_string();
             }
         }
+        let legacy = std::fs::read_to_string(&self.settings_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Settings>(&text).ok());
+        let archived = self.settings_path.with_file_name("settings.json.migrated");
+        let settings = legacy.or_else(|| {
+            std::fs::read_to_string(archived)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+        });
+        let name = match settings {
+            None => "dark".to_string(),
+            Some(settings) if !settings.theme.trim().is_empty() => settings.theme.trim().to_string(),
+            Some(settings) if settings.dark() => "dark".to_string(),
+            Some(_) => "light".to_string(),
+        };
+        self.save_theme_mirror(&name);
+        name
     }
 
     /// 就地改一项设置后整体回写（读-改-写，避免各设置项互相覆盖）。
@@ -490,20 +578,17 @@ impl SessionStore {
         }
     }
 
-    /// 保存主题选择（"dark" / "light"）；失败仅记日志。
-    pub fn save_theme(&self, dark: bool) {
+    /// 保存主题选择：旧版 `"dark"` / `"light"` 或命名主题名；失败仅记日志。
+    pub fn save_theme_name(&self, name: &str) {
         self.update_settings(|settings| {
-            settings.theme = if dark { "dark" } else { "light" }.to_string();
+            settings.theme = name.to_string();
         });
-        self.save_theme_mirror(dark);
+        self.save_theme_mirror(name);
     }
 
     /// 仅更新加密库锁定期间可读取的非敏感主题启动镜像。
-    pub fn save_theme_mirror(&self, dark: bool) {
-        if let Err(error) = write_atomic(
-            &self.theme_path,
-            if dark { "dark" } else { "light" }.as_bytes(),
-        ) {
+    pub fn save_theme_mirror(&self, name: &str) {
+        if let Err(error) = write_atomic(&self.theme_path, name.as_bytes()) {
             log::warn!("写入 theme.txt 失败: {error}");
         }
     }
@@ -797,8 +882,10 @@ mod tests {
         let store = store("settings-roundtrip");
         store.update_settings(|settings| settings.theme = "light".to_string());
         assert_eq!(store.load_settings().theme, "light");
-        store.save_theme_mirror(true);
-        assert!(store.load_theme());
+        store.save_theme_mirror("dark");
+        assert_eq!(store.load_theme_name(), "dark");
+        store.save_theme_mirror("Tokyo Night");
+        assert_eq!(store.load_theme_name(), "Tokyo Night");
         store.save_language("en");
         assert_eq!(store.load_language(), "en");
     }
@@ -847,6 +934,7 @@ mod tests {
             ws: Some(WsParams {
                 path: "/ws".into(),
                 tls: true,
+                mode: WsMode::Ttyd,
             }),
             ssh: None,
         };

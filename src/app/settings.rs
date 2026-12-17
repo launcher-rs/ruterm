@@ -356,7 +356,7 @@ impl RuTermApp {
             .into_any_element()
     }
 
-    /// 「外观」分页：明暗主题（与 `Ctrl+T`、标题栏 ☀☾ 同一开关）与界面语言。
+    /// 「外观」分页：界面配色（预设色卡 + 明暗快捷开关）与界面语言。
     pub(super) fn render_appearance_tab(
         &self,
         pal: &Palette,
@@ -364,6 +364,65 @@ impl RuTermApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let locale = crate::i18n::current_locale(cx);
+        let current_key = appearance::ui_theme_key(cx);
+        let current_label = match current_key.as_str() {
+            "light" => tr!(cx, "亮色"),
+            "dark" => tr!(cx, "暗色"),
+            _ => SharedString::from(cx.theme().theme_name().to_string()),
+        };
+        let mut rows = Vec::new();
+        for pair in appearance::UI_THEME_PRESETS.chunks(2) {
+            let mut row = h_flex().w_full().gap_2();
+            for key in pair {
+                let active = current_key == *key;
+                let (bg, accent, fg) = appearance::ui_theme_swatches(cx, key);
+                let text: SharedString = match *key {
+                    "dark" => tr!(cx, "默认暗色"),
+                    "light" => tr!(cx, "默认亮色"),
+                    other => SharedString::from(other.to_string()),
+                };
+                let dot = |color: Hsla| {
+                    div()
+                        .size(px(10.0))
+                        .rounded_full()
+                        .bg(color)
+                        .border_1()
+                        .border_color(pal.border)
+                };
+                let mut item = h_flex()
+                    .id(SharedString::from(format!("settings-ui-theme-{key}")))
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(if active { pal.accent } else { pal.border })
+                    .bg(if active { pal.segment_bg } else { pal.card_bg })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(pal.card_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_ui_theme(key, window, cx);
+                    }));
+                item = item
+                    .child(h_flex().flex_shrink_0().gap_1().child(dot(bg)).child(dot(accent)).child(dot(fg)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_ellipsis()
+                            .child(text),
+                    );
+                row = row.child(item);
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1());
+            }
+            rows.push(row);
+        }
         v_flex()
             .id("settings-tab-appearance")
             .gap_3()
@@ -371,7 +430,7 @@ impl RuTermApp {
                 div()
                     .text_sm()
                     .text_color(pal.muted)
-                    .child(tr!(cx, "主题切换立即生效并写入凭据库，下次启动沿用。")),
+                    .child(tr!(cx, "点击配色立即整套换色并写入凭据库，下次启动沿用。")),
             )
             .child(
                 h_flex()
@@ -380,11 +439,7 @@ impl RuTermApp {
                     .child(div().text_sm().text_color(pal.muted).child(tr!(
                         cx,
                         "当前主题：{theme}",
-                        theme = if dark {
-                            tr!(cx, "暗色")
-                        } else {
-                            tr!(cx, "亮色")
-                        }
+                        theme = current_label
                     )))
                     .child(
                         Button::new("settings-toggle-theme")
@@ -399,6 +454,17 @@ impl RuTermApp {
                                 this.toggle_theme(window, cx);
                             })),
                     ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(tr!(cx, "界面配色")),
+                    )
+                    .children(rows),
             )
             .child(
                 h_flex()

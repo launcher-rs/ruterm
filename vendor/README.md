@@ -24,6 +24,14 @@
 实现（CF_HDROP / 文件流）回移到 IronRDP 0.17 钉的 cliprdr 0.7 上（0.7 只有文本），
 只保留 Windows 后端，Linux 继续走 stub；并补充拖放上传的进度登记。
 
+### rgpui-markdown
+上游 rgpui 的 Markdown 渲染组件（Apache-2.0）。本地补丁：选区模式下代码块改为
+与段落相同的 `SelectableText` 渲染，按字符位置映射字节偏移，支持块内框选与
+Ctrl+C 复制精确文本；保留右上角「Copy」整块复制按钮。原实现把代码块当单个叶子，
+在块内按下拖动始终是空选区，导致文档里的代码无法选中复制（详见
+`src/rich_text.rs` 的 `RuTerm 本地补丁` 注释）。副本仅保留本项目用到的默认特性，
+latex / mermaid / syntax-highlight 依赖未引入。
+
 ## 许可证
 
 各子目录的 LICENSE 文件为上游原文，未做改动。

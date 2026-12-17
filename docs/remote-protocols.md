@@ -203,7 +203,7 @@ sudo ufw allow 5900/tcp
 
 - **串口**：一根 USB-TTL（CH340/CP2102）或 Console 线；TX/RX 短接可自测回环。RuTerm 里协议选 Serial、端口填 `COM3`（Windows）或 `/dev/ttyUSB0`（Linux），配 115200 8-N-1。
 - **裸 TCP**：任意 TCP 服务。自测可用 `python -m http.server 8080` 看原始 HTTP 响应，或跑一个 echo 服务。RuTerm 里协议选 TCP、填地址和端口。
-- **WS**：Web 终端网关 `ttyd -p 7681 cmd`，或 `websocat -s 9001` 做回显。RuTerm 里协议选 WS、地址端口、`wss://` 要勾「加密传输」。
+- **WS**：Web 终端网关 `ttyd -p 7681 cmd` / GoTTY `gotty -p 8080 cmd`（对端类型选「自动识别」或对应网关，默认路径 `/ws`），或 `websocat -s 9001` 做回显（对端类型选「原始字节」，路径 `/`）；`wss://` 要勾「加密传输」。
 
 > 完整的回显服务脚本、参数验证和 GUI 检查单见内置文档《协议手测指南》。
 

@@ -10,8 +10,6 @@ use crate::local_shell::NetTool;
 use crate::sessions::AuthMethod;
 use crate::tr;
 
-use crate::desktop::Protocol;
-
 use super::*;
 
 /// 认证方式的展示名（"SSH Agent" 是产品名，两种语言都原样显示）。
@@ -77,11 +75,6 @@ impl RuTermApp {
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let menu = menu.min_w(px(168.0));
-        // 主机行右键「远程桌面…」：用该行地址预填；空白 / 分组处则打开空表单。
-        let host_id = match &target {
-            MenuTarget::HostId(id) => Some(*id),
-            _ => None,
-        };
         // 「新建主机…」落在右键目标所在的分组：分组上直接进该组，
         // 主机上沿用该主机的组，空白处则是未分组。
         let target_group = match &target {
@@ -259,40 +252,6 @@ impl RuTermApp {
                 false,
                 move |this, window, cx| {
                     this.open_form_in_group(target_group.clone(), window, cx);
-                },
-            ))
-            .item(Self::menu_item(
-                entity.clone(),
-                tr!(cx, "远程桌面…"),
-                Some(IconName::Frame),
-                false,
-                false,
-                move |this, window, cx| match host_id {
-                    Some(id) => {
-                        let ids = this.machine_member_ids(id);
-                        // 机器里已有 RDP / VNC 端点就直接连它，而不是新开一个空表单。
-                        let desktop = this
-                            .hosts
-                            .iter()
-                            .find(|host| ids.contains(&host.id) && host.protocol.is_desktop())
-                            .cloned();
-                        if let Some(host) = desktop {
-                            this.open_desktop_for_saved(&host, window, cx);
-                            return;
-                        }
-                        let Some(host) = this.hosts.iter().find(|host| host.id == id).cloned()
-                        else {
-                            return;
-                        };
-                        this.open_desktop_prefilled(
-                            Protocol::Vnc,
-                            host.host,
-                            Protocol::Vnc.default_port(),
-                            window,
-                            cx,
-                        );
-                    }
-                    None => this.new_desktop_with(None, window, cx),
                 },
             ))
             .item(Self::menu_item(

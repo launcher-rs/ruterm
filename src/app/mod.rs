@@ -2,6 +2,8 @@
 //! 功能实现按模块拆在同目录：tabs / connect / files / forwards / hosts / settings 等。
 
 mod appearance;
+
+pub(crate) use appearance::apply_ui_theme_name;
 mod completion;
 mod connect;
 mod docs_view;
@@ -897,23 +899,15 @@ impl RuTermApp {
                     return;
                 }
             };
-            // 只认明确的 "light" / "dark"：历史库里可能残留空串或旧值，
-            // `theme != "light"` 会把它们误判成暗色，覆盖启动镜像里用户刚选的亮色。
+            // 空串是历史残留 / 未设置：跳过，避免覆盖启动镜像里用户刚选的配色。
+            // 值可以是旧版 "light" / "dark"，也可以是内置命名主题。
             if let Ok(Some(theme)) = vault.setting("theme").await
-                && matches!(theme.as_str(), "light" | "dark")
+                && !theme.trim().is_empty()
             {
-                let dark = theme == "dark";
+                let theme = theme.trim().to_string();
                 let _ = this.update(cx, |this, cx| {
-                    this.store.save_theme_mirror(dark);
-                    rgpui::theme::Theme::change(
-                        if dark {
-                            rgpui::theme::ThemeMode::Dark
-                        } else {
-                            rgpui::theme::ThemeMode::Light
-                        },
-                        None,
-                        cx,
-                    );
+                    this.store.save_theme_mirror(&theme);
+                    apply_ui_theme_name(&theme, None, cx);
                     cx.notify();
                 });
             }
@@ -1807,7 +1801,13 @@ impl Render for RuTermApp {
                 let history_open = self.right_dock_open();
                 let history_width = self.right_panel_width;
                 let width_sink = self.split_width.clone();
-                let row = h_flex().relative().size_full().min_w_0().child(
+                let row = h_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .min_w_0()
+                    .child(
                     // 回填容器宽度给拖拽换算；绝对定位不参与布局。
                     canvas(
                         move |bounds, _, _| width_sink.set(bounds.size.width.as_f32()),

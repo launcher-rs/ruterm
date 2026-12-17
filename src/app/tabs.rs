@@ -166,9 +166,10 @@ pub(super) enum Resume {
         /// 地址与端口：主机被删或改成别的协议时仍能按原地址重连。
         host: String,
         port: u16,
-        /// URL 路径与 TLS 快照；重连时优先用主机的最新参数。
+        /// URL 路径、TLS 与对端类型快照；重连时优先用主机的最新参数。
         path: String,
         tls: bool,
+        mode: crate::sessions::WsMode,
         /// 来源主机：重连时优先用列表里的最新配置。
         source: Option<HostConfig>,
     },
@@ -512,6 +513,7 @@ impl RuTermApp {
                 port,
                 path,
                 tls,
+                mode,
                 source,
             } => {
                 // 主机可能被编辑过：仍为 WebSocket 时按最新地址 / 端口 / 参数重连；
@@ -519,7 +521,7 @@ impl RuTermApp {
                 let latest = source
                     .as_ref()
                     .and_then(|saved| self.hosts.iter().find(|item| item.id == saved.id).cloned());
-                let mut params = crate::sessions::WsParams { path, tls };
+                let mut params = crate::sessions::WsParams { path, tls, mode };
                 let (host, port, source) = match latest {
                     Some(latest) if latest.protocol == ProtocolKind::Ws => {
                         if let Some(saved) = latest.extras.ws.clone() {

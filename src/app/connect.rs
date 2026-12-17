@@ -985,19 +985,23 @@ impl RuTermApp {
         else {
             return;
         };
-        let url = crate::protocols::ws::build_url(&host, port, &params.path, params.tls);
+        let path = params.effective_path();
+        let url = crate::protocols::ws::build_url(&host, port, &path, params.tls);
+        // 自动识别且路径留空：先试网关默认 /ws，失败再回退根路径（原始字节服务常见）。
+        let fallback = (params.mode == crate::sessions::WsMode::Auto && !params.has_explicit_path())
+            .then(|| crate::protocols::ws::build_url(&host, port, "/", params.tls));
         let resume = Resume::Ws {
             host: host.clone(),
             port,
             path: params.path.clone(),
             tls: params.tls,
+            mode: params.mode,
             source: source.clone(),
         };
         let handle = crate::protocols::ws::start(
-            host,
-            port,
-            params.path,
-            params.tls,
+            url.clone(),
+            params.mode,
+            fallback,
             handles,
             Duration::from_secs(self.session_prefs.connect_timeout),
             self.open_session_log("WS", &url),

@@ -1150,6 +1150,9 @@ pub struct SidebarPrefs {
     /// 内置「本地终端」分组是否折叠。它不入 `groups`，但折叠态同样要跨重启保留。
     #[serde(default)]
     pub(super) local_collapsed: bool,
+    /// 顶部「收藏」分区是否折叠；同样不占分组条目，折叠态跨重启保留。
+    #[serde(default)]
+    pub(super) favorites_collapsed: bool,
     /// 主机 id 的手动排序（跨组一条序列，渲染时只取组内相对次序）。
     #[serde(default)]
     pub(super) order: Vec<i64>,
@@ -1248,6 +1251,11 @@ impl SidebarPrefs {
     /// 折叠 / 展开内置「本地终端」分组。
     pub(super) fn toggle_local(&mut self) {
         self.local_collapsed = !self.local_collapsed;
+    }
+
+    /// 折叠 / 展开顶部「收藏」分区。
+    pub(super) fn toggle_favorites(&mut self) {
+        self.favorites_collapsed = !self.favorites_collapsed;
     }
 
     /// 展开分组（新主机落进折叠组时调用，避免保存后"看不见"）。
@@ -1789,12 +1797,18 @@ mod tests {
         prefs.toggle_local();
         assert!(prefs.local_collapsed);
 
+        // 顶部「收藏」分区同理，折叠态进 JSON。
+        prefs.toggle_favorites();
+        assert!(prefs.favorites_collapsed);
+
         let restored = SidebarPrefs::from_json(&prefs.to_json());
         assert_eq!(restored, prefs);
         assert!(restored.local_collapsed);
+        assert!(restored.favorites_collapsed);
 
         // 旧版 JSON 没有该字段：读回默认展开，不能报错或丢其它偏好。
         let old = SidebarPrefs::from_json(r#"{"groups":[{"name":"生产","collapsed":true}]}"#);
+        assert!(!old.favorites_collapsed);
         assert!(!old.local_collapsed);
         assert!(old.collapsed("生产"));
 

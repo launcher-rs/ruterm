@@ -29,6 +29,35 @@ const PORT_TIMEOUT: Duration = Duration::from_millis(100);
 /// 串口会话句柄；生命周期契约与 Telnet 完全一致。
 pub type SerialSession = crate::protocols::SessionHandle;
 
+/// 列出本机可用串口设备名（COM1 / /dev/ttyUSB0…），COM 口按数字序排。
+/// 枚举失败（驱动异常等）按空列表处理，由界面提示手动填写。
+pub(crate) fn available_ports() -> Vec<String> {
+    let mut ports: Vec<String> = serialport::available_ports()
+        .map(|ports| ports.into_iter().map(|port| port.port_name).collect())
+        .unwrap_or_default();
+    ports.sort_by_key(|name| match name.strip_prefix("COM").and_then(|num| num.parse::<u32>().ok()) {
+        Some(num) => (0u8, num, String::new()),
+        None => (1, 0, name.clone()),
+    });
+    ports.dedup();
+    ports
+}
+
+/// 会话横幅里的串口参数摘要：`COM3（115200 8-N/1）`。
+pub(crate) fn summary(device: &str, params: &SerialParams) -> String {
+    let parity = match params.parity {
+        SerialParity::None => "N",
+        SerialParity::Odd => "O",
+        SerialParity::Even => "E",
+        SerialParity::Mark => "M",
+        SerialParity::Space => "S",
+    };
+    format!(
+        "{device}（{} {}-{}/{}）",
+        params.baud, params.data_bits, parity, params.stop_bits
+    )
+}
+
 /// 在 rgpui 的 tokio 运行时上启动串口会话。
 ///
 /// `log` 是会话日志（None = 设置里未开启，`feed` 纯转发）。
@@ -58,19 +87,7 @@ pub fn start<C: AppContext>(
         })
         .expect("无法启动 ruterm 串口上行泵线程");
 
-    let summary = format!(
-        "{device}（{} {}-{}/{}）",
-        params.baud,
-        params.data_bits,
-        match params.parity {
-            SerialParity::None => "N",
-            SerialParity::Odd => "E",
-            SerialParity::Even => "E",
-            SerialParity::Mark => "M",
-            SerialParity::Space => "S",
-        },
-        params.stop_bits,
-    );
+    let summary = summary(&device, &params);
     feed.feed(format!("\r\n[ruterm] 正在打开串口 {summary}…\r\n").into_bytes());
 
     let closing_feed = feed.clone();
@@ -117,8 +134,11 @@ async fn run(
         .open()
         .with_context(|| format!("无法打开串口 {device}"))?;
     // 与 PuTTY / MobaXterm 一致：打开即拉高 DTR / RTS。个别驱动不支持时忽略。
+    // 开硬件流控时 RTS 由驱动按接收缓冲自动控制，不能强行常置为高。
     let _ = reader.write_data_terminal_ready(true);
-    let _ = reader.write_request_to_send(true);
+    if params.flow != SerialFlow::Hardware {
+        let _ = reader.write_request_to_send(true);
+    }
 
     let mut writer = reader
         .try_clone()
@@ -206,6 +226,8 @@ fn data_bits(bits: u8) -> DataBits {
 const fn parity(parity: SerialParity) -> Parity {
     match parity {
         SerialParity::Odd => Parity::Odd,
+        // serialport 4 只暴露 None / Odd / Even 三档；Mark / Space 保留在模型里
+        // 以便旧数据不丢，落到驱动层时按偶校验兜底。
         SerialParity::Even | SerialParity::Mark | SerialParity::Space => Parity::Even,
         SerialParity::None => Parity::None,
     }
@@ -260,5 +282,107 @@ mod tests {
         assert_eq!(params.parity, SerialParity::None);
         assert_eq!(params.stop_bits, 1);
         assert_eq!(params.flow, SerialFlow::None);
+    }
+
+    #[test]
+    fn summary_prints_parity_abbreviation_correctly() {
+        let mut params = SerialParams {
+            baud: 9600,
+            ..SerialParams::default()
+        };
+        assert_eq!(summary("COM3", &params), "COM3（9600 8-N/1）");
+        params.parity = SerialParity::Odd;
+        assert_eq!(summary("COM3", &params), "COM3（9600 8-O/1）");
+        params.parity = SerialParity::Even;
+        params.stop_bits = 2;
+        assert_eq!(summary("/dev/ttyUSB0", &params), "/dev/ttyUSB0（9600 8-E/2）");
+    }
+
+    /// 准备一份会话句柄包装（外联终端下行通道 + 测试上行通道）。
+    fn harness() -> (
+        crate::session::session_log::LoggingFeed,
+        mpsc::UnboundedSender<PtyBoundMessage>,
+        mpsc::UnboundedReceiver<PtyBoundMessage>,
+    ) {
+        let mut builder =
+            rgpui_term::TerminalBuilder::new_external(None).expect("外联后端");
+        let rgpui_term::ExternalHandles { feed, .. } =
+            builder.take_external_handles().expect("外联句柄");
+        let (up_tx, up_rx) = mpsc::unbounded_channel();
+        (
+            crate::session::session_log::LoggingFeed::new(feed, None),
+            up_tx,
+            up_rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn run_errors_on_a_missing_device() {
+        let (feed, _up_tx, up_rx) = harness();
+        let started = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (disconnect_tx, disconnect_rx) = oneshot::channel();
+        let device = if cfg!(windows) {
+            r"\\.\RUTERM_NO_SUCH_PORT"
+        } else {
+            "/dev/ruterm_no_such_port"
+        };
+        let result = run(
+            device.to_string(),
+            SerialParams::default(),
+            feed,
+            up_rx,
+            started.clone(),
+            disconnect_rx,
+            ready_tx,
+        )
+        .await;
+        let error = result.expect_err("不存在的设备应报错");
+        assert!(
+            format!("{error:#}").contains("无法打开串口"),
+            "错误应带设备上下文：{error:#}"
+        );
+        assert!(!started.load(Ordering::SeqCst), "未打开设备不该置位");
+        drop(disconnect_tx);
+        drop(ready_rx);
+    }
+
+    /// 真实硬件冒烟：需要本机存在串口设备（默认跳过）。
+    /// 运行：`RUTERM_TEST_SERIAL_PORT=COM1 cargo test --bin ruterm serial -- --ignored`
+    #[tokio::test]
+    #[ignore = "需要真实串口：设置 RUTERM_TEST_SERIAL_PORT 后显式运行"]
+    async fn opens_and_closes_a_real_serial_port() {
+        let Ok(device) = std::env::var("RUTERM_TEST_SERIAL_PORT") else {
+            return;
+        };
+        let (feed, _up_tx, up_rx) = harness();
+        let started = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (disconnect_tx, disconnect_rx) = oneshot::channel();
+        let task = tokio::spawn(run(
+            device.clone(),
+            SerialParams::default(),
+            feed,
+            up_rx,
+            started.clone(),
+            disconnect_rx,
+            ready_tx,
+        ));
+        match tokio::time::timeout(Duration::from_secs(5), ready_rx).await {
+            Ok(Ok(())) => {}
+            // 设备当前被其他程序占用 / 是虚拟蓝牙口：允许跳过，只记录。
+            Ok(Err(_)) => {
+                eprintln!("跳过：{device} 未就绪");
+                return;
+            }
+            Err(_) => panic!("打开串口 {device} 超时"),
+        }
+        assert!(started.load(Ordering::SeqCst));
+        disconnect_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run 未在断开后退出")
+            .expect("join 失败");
+        assert!(result.is_ok(), "主动关闭应正常退出：{result:?}");
     }
 }

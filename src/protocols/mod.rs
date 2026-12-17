@@ -24,8 +24,8 @@ pub(crate) mod ws;
 /// 一种协议的静态元数据：展示名、默认端口、会话类别、列表副标题前缀。
 ///
 /// 新增协议时只需在 [`spec`] 里加一条记录，主机表单的分段选项、默认端口、
-/// 列表副标题等都从这里取，不必逐个 UI 文件补 `match`。图标因依赖 UI 类型
-/// 且 SSH 按认证方式变化，仍由 `app::hosts::host_icon` 负责。
+/// 列表副标题等都从这里取，不必逐个 UI 文件补 `match`。图标因依赖 UI 类型，
+/// 仍由 `app::hosts::host_icon` 负责，同样按协议一一对应。
 #[derive(Clone, Copy, Debug)]
 pub struct ProtocolSpec {
     /// 展示名（表单分段、菜单、状态栏）。
@@ -34,7 +34,7 @@ pub struct ProtocolSpec {
     pub default_port: u16,
     /// 是否远程桌面协议（点开走桌面标签，不进终端）。
     pub desktop: bool,
-    /// 列表副标题前缀；SSH 无前缀（直接显示 user@host:port）。
+    /// 列表副标题前缀：所有协议统一带 `<协议> · `，一眼看出连的是哪类主机。
     pub subtitle_prefix: &'static str,
 }
 
@@ -45,7 +45,7 @@ const fn spec(kind: ProtocolKind) -> ProtocolSpec {
             label: "SSH",
             default_port: 22,
             desktop: false,
-            subtitle_prefix: "",
+            subtitle_prefix: "SSH · ",
         },
         ProtocolKind::Telnet => ProtocolSpec {
             label: "Telnet",

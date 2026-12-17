@@ -846,6 +846,13 @@ impl RuTermApp {
         self.persist_sidebar(cx);
     }
 
+    /// 折叠 / 展开顶部的「收藏」分区。
+    pub(super) fn toggle_favorites(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.toggle_favorites();
+        cx.notify();
+        self.persist_sidebar(cx);
+    }
+
     /// 打开分组新建 / 重命名弹窗；`Some(原名)` 表示重命名。
     pub(super) fn open_group_prompt(
         &mut self,
@@ -1087,13 +1094,13 @@ impl RuTermApp {
     }
 
     /// 主机行图标：Telnet / WS 用地球标（同为网络文本协议），裸 TCP 用网络标，
-    /// 串口用芯片标（设备控制台）；SSH 按认证方式区分，一眼看出连这台机器要什么凭据。
+    /// 串口用芯片标（设备控制台）；SSH 按认证方式区分，远程桌面共用窗口图标。
+    /// 协议区分主要靠行尾的协议小标签，图标保持原有语义，不强行一协议一图标。
     pub(super) fn host_icon(host: &HostConfig) -> IconName {
         match host.protocol {
             ProtocolKind::Telnet | ProtocolKind::Ws => IconName::Globe,
             ProtocolKind::Tcp => IconName::Network,
             ProtocolKind::Serial => IconName::Cpu,
-            // 桌面协议共用「窗口」图标：当前图标集里没有显示器图标。
             ProtocolKind::Rdp | ProtocolKind::Vnc => IconName::Frame,
             ProtocolKind::Ssh => match host.auth {
                 AuthMethod::Agent => IconName::Network,
@@ -1256,6 +1263,7 @@ impl RuTermApp {
         &self,
         group: &MachineGroup,
         pal: &Palette,
+        row_prefix: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let primary = &self.hosts[group.primary];
@@ -1294,7 +1302,7 @@ impl RuTermApp {
             };
             chips = chips.child(
                 div()
-                    .id(SharedString::from(format!("machine-chip-{member_id}")))
+                    .id(SharedString::from(format!("{row_prefix}chip-{member_id}")))
                     .flex_shrink_0()
                     .text_xs()
                     .px_1()
@@ -1314,7 +1322,7 @@ impl RuTermApp {
             );
         }
 
-        Self::row_base(SharedString::from(format!("host-row-{id}")), pal, px(22.0))
+        Self::row_base(SharedString::from(format!("{row_prefix}{id}")), pal, px(22.0))
             // 双击才连接：手快点两下不会误开两条会话。
             .on_double_click(cx.listener(move |this, _, window, cx| {
                 this.click_host(id, window, cx);
@@ -1343,10 +1351,11 @@ impl RuTermApp {
                             .child(Self::machine_subtitle(primary)),
                     ),
             )
-            .when(group.members.len() > 1, |row| row.child(chips))
+            // 协议小标签始终显示：单协议主机也能一眼看出是 SSH 还是 RDP/VNC/Telnet。
+            .child(chips)
             .child(
                 div()
-                    .id(SharedString::from(format!("host-fav-{id}")))
+                    .id(SharedString::from(format!("{row_prefix}fav-{id}")))
                     .flex_shrink_0()
                     .text_sm()
                     .px_1()
@@ -1420,6 +1429,16 @@ impl RuTermApp {
                 &self.recent_hosts,
             )
         });
+        // 收藏区：跨分组汇总所有 ★ 主机，搜索态不重复展示，固定放在主机列表最上方。
+        // 收藏主机仍保留在各自分组里（原分组内也排在非收藏之前）。
+        let favorites: Vec<MachineGroup> = if !query.is_empty() {
+            Vec::new()
+        } else {
+            rows.iter()
+                .filter(|(group, _)| self.hosts[group.primary].favorite)
+                .map(|(group, _)| group.clone())
+                .collect()
+        };
         // 分桶：先按偏好里的组顺序建桶，末尾恒有「未分组」。
         let mut buckets: Vec<(String, Vec<MachineGroup>)> = self
             .sidebar
@@ -1477,6 +1496,57 @@ impl RuTermApp {
         // 搜索命中本机 shell 时，主机没有命中也不该再叠一句"无匹配主机"。
         let local_hit = !local_rows.is_empty();
         let mut list = v_flex().gap_px().min_h_full().children(local_rows);
+        if !favorites.is_empty() {
+            let fav_collapsed = self.sidebar.favorites_collapsed;
+            list = list
+                .child(
+                    h_flex()
+                        .id("favorites-header")
+                        .w_full()
+                        .pl(px(2.0))
+                        .pr_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .font_weight(rgpui::FontWeight(600.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(pal.card_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_favorites(cx);
+                        }))
+                        .child(
+                            Icon::new(if fav_collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .xsmall()
+                            .text_color(pal.muted),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(pal.accent)
+                                .child("★"),
+                        )
+                        .child(div().flex_1().min_w_0().child(tr!(cx, "收藏")))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(pal.muted)
+                                .child(favorites.len().to_string()),
+                        ),
+                )
+                .when(!fav_collapsed, |list| {
+                    list.children(
+                        favorites
+                            .iter()
+                            .map(|group| self.render_host_row(group, &pal, "fav-host-row-", cx)),
+                    )
+                });
+        }
         for (name, rows) in &buckets {
             // 「未分组」只是兜底桶：没有未分组主机时根本不渲染——否则刚建完分组、一台主机都没加时，
             // 它会和空的新组并排出现，看着像凭空多了一个组。自定义空组保留（那是有意建的容器）。
@@ -1491,7 +1561,7 @@ impl RuTermApp {
             }
             list = list.children(
                 rows.iter()
-                    .map(|group| self.render_host_row(group, &pal, cx)),
+                    .map(|group| self.render_host_row(group, &pal, "host-row-", cx)),
             );
         }
         // 树顶已有本机 shell 列表，首启动不再塞"暂无主机"那行大字（空着比提示好看）；

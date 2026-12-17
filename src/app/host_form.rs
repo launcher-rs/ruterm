@@ -4,15 +4,15 @@ use rgpui::components::Select;
 use rgpui::input_ui::{Input, InputContentType, InputState};
 use rgpui::prelude::*;
 use rgpui::{
-    AnyElement, Button, ButtonVariants, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, ScrollableElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, h_flex, px, v_flex,
+    AnyElement, Button, ButtonVariants, Context, Entity, FontWeight, Icon, IconName,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollableElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, h_flex, px, v_flex,
 };
 
 use crate::NewHost;
 use crate::sessions::{
     AuthMethod, HostConfig, HostExtras, ProtocolKind, SerialFlow, SerialParity, SerialParams,
-    WsParams,
+    WsMode, WsParams,
 };
 use crate::tr;
 
@@ -33,6 +33,66 @@ pub(super) struct FormSeed {
     pub(super) user: Option<String>,
     /// 新建端点要归属的机器 id；0＝新建一台机器（迁移时按地址再归并）。
     pub(super) machine_id: i64,
+}
+
+/// 表单左侧导航的分栏（参考 WindTerm 新建会话页的分类导航）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FormSection {
+    /// 会话：展示名、地址、端口、用户名、密码、分组 / 跳板机。
+    Session,
+    /// 认证（仅 SSH）：认证方式、私钥来源 / 路径、口令。
+    Auth,
+    /// 终端（仅 SSH）：X11 转发等终端行为。
+    Terminal,
+    /// 串口（仅串口）：检测到的端口与串口参数。
+    Serial,
+    /// WebSocket（仅 WS）：对端类型、URL 路径、TLS。
+    Ws,
+}
+
+impl FormSection {
+    fn label(self) -> &'static str {
+        match self {
+            FormSection::Session => "会话",
+            FormSection::Auth => "认证",
+            FormSection::Terminal => "终端",
+            FormSection::Serial => "串口",
+            FormSection::Ws => "WebSocket",
+        }
+    }
+
+    /// 当前协议下可见的分栏（顺序即左侧导航顺序）。
+    fn for_protocol(protocol: ProtocolKind) -> Vec<FormSection> {
+        let mut sections = vec![FormSection::Session];
+        match protocol {
+            ProtocolKind::Ssh => sections.extend([FormSection::Auth, FormSection::Terminal]),
+            ProtocolKind::Serial => sections.push(FormSection::Serial),
+            ProtocolKind::Ws => sections.push(FormSection::Ws),
+            ProtocolKind::Telnet | ProtocolKind::Tcp | ProtocolKind::Rdp | ProtocolKind::Vnc => {}
+        }
+        sections
+    }
+
+    /// 表单分栏对应的协议图标。
+    fn icon(self, protocol: ProtocolKind) -> rgpui::IconName {
+        match self {
+            FormSection::Session => protocol_icon(protocol),
+            FormSection::Auth => rgpui::IconName::File,
+            FormSection::Terminal => rgpui::IconName::Network,
+            FormSection::Serial => rgpui::IconName::Cpu,
+            FormSection::Ws => rgpui::IconName::Globe,
+        }
+    }
+}
+
+/// 协议在多行分段与表单标签页上的图标（与主机列表 `host_icon` 的协议口径一致）。
+fn protocol_icon(protocol: ProtocolKind) -> rgpui::IconName {
+    match protocol {
+        ProtocolKind::Telnet | ProtocolKind::Ws => rgpui::IconName::Globe,
+        ProtocolKind::Tcp | ProtocolKind::Ssh => rgpui::IconName::Network,
+        ProtocolKind::Serial => rgpui::IconName::Cpu,
+        ProtocolKind::Rdp | ProtocolKind::Vnc => rgpui::IconName::Frame,
+    }
 }
 
 /// 新建/编辑主机表单（各字段为受控输入状态）。
@@ -75,6 +135,12 @@ pub(super) struct NewHostForm {
     pub(super) ws_path: Entity<InputState>,
     /// WebSocket 是否走 TLS（wss://）。
     pub(super) ws_tls: bool,
+    /// WebSocket 对端类型（原始字节 / ttyd / GoTTY / 自动识别）。
+    pub(super) ws_mode: WsMode,
+    /// 左侧导航当前停留的分栏。
+    pub(super) section: FormSection,
+    /// 表单打开时枚举到的本机串口（点「刷新」重取）。
+    pub(super) serial_ports: Vec<String>,
     /// SSH 是否请求 X11 转发（仅 Ssh 协议有效）。
     pub(super) x11_forward: bool,
     /// Some(id)＝编辑既有主机（保存时按该 id 原位替换）。
@@ -310,7 +376,8 @@ impl RuTermApp {
             stop_bits: saved_serial.stop_bits,
             flow: saved_serial.flow,
             ws_path: cx.new(|cx| {
-                let input = InputState::new(window, cx).placeholder(tr!(cx, "URL 路径（留空为 /）"));
+                let input = InputState::new(window, cx)
+                    .placeholder(tr!(cx, "留空：网关默认 /ws，原始字节为 /"));
                 if saved_ws.path.is_empty() {
                     input
                 } else {
@@ -318,6 +385,14 @@ impl RuTermApp {
                 }
             }),
             ws_tls: saved_ws.tls,
+            // 新建默认自动识别网关；编辑沿用已保存类型（旧配置缺省为原始字节）。
+            ws_mode: if existing.is_some() {
+                saved_ws.mode
+            } else {
+                WsMode::Auto
+            },
+            section: FormSection::Session,
+            serial_ports: crate::protocols::serial::available_ports(),
             x11_forward: saved_ssh.x11_forward,
             editing: edit_id,
             machine_id: existing
@@ -411,6 +486,7 @@ impl RuTermApp {
             ws: (protocol == ProtocolKind::Ws).then_some(WsParams {
                 path: ws_path_raw,
                 tls: form.ws_tls,
+                mode: form.ws_mode,
             }),
             ssh: (protocol == ProtocolKind::Ssh).then_some(crate::sessions::SshParams {
                 x11_forward: form.x11_forward,
@@ -807,28 +883,34 @@ impl RuTermApp {
         self.open_form(window, cx);
     }
 
-    /// 新建/编辑主机：居中模态弹窗。遮罩只挡交互、点击不关闭（防误丢已填内容），
-    /// 关闭仅走"取消"按钮或标题栏 ×。
+    /// 新建/编辑主机：参考 WindTerm 新建会话页的双栏弹窗——顶部协议标签页、
+    /// 左侧分栏导航、右侧字段区、底部保存 / 取消。遮罩只挡交互、点击不关闭
+    /// （防误丢已填内容），关闭仅走"取消"按钮或右上角 ×。
     pub(super) fn render_form_dialog(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let pal = self.palette(cx);
         let Some(form) = self.new_host.as_ref() else {
             return div().into_any_element();
         };
-        // 默认窗口只有 720 高，字段一多表单就会顶出可视区。整卡最大高度跟着窗口走，
-        // 字段区自己滚动，标题与底部按钮永远留在窗口内。
-        let max_height = (window.viewport_size().height - px(48.0)).max(px(360.0));
-        // 注意这里必须用确定高度 h 而不是 max_h：rgpui 的滚动区以自身布局高度计算滚动范围，
-        // max_h 下内容会把滚动区撑到固有高度、最后只是被卡片裁掉，根本滚不动。
-        let fields_height = (max_height - px(160.0)).max(px(200.0));
-        let methods = [
-            AuthMethod::Agent,
-            AuthMethod::IdentityFile,
-            AuthMethod::Password,
-        ];
-        let selected = form.auth;
         let protocol = form.protocol;
-        let save_checked = form.save_secret;
+        let sections = FormSection::for_protocol(protocol);
+        // 切换协议后旧分栏可能不再属于当前协议：渲染时兜底回会话页。
+        let section = if sections.contains(&form.section) {
+            form.section
+        } else {
+            FormSection::Session
+        };
         let editing = form.editing.is_some();
+        let viewport = window.viewport_size();
+        // 顶部留白固定、高度随分栏内容伸缩：切换协议 / 分栏时标签栏与导航不上下跳动，
+        // 只从底部伸缩（WindTerm 新建会话窗口同样是左上锚定的固定外框）。
+        let max_height = (viewport.height - px(112.0)).max(px(320.0));
+        // 头部（标题 + 协议标签页）与底部按钮固定，中间字段区按分栏内容估算高度并滚动。
+        let chrome_height = px(188.0);
+        let body_max = (max_height - chrome_height).max(px(150.0));
+        let body_height = px(estimated_section_height(protocol, form.auth, section))
+            .min(body_max)
+            .max(px(150.0));
+        let dialog_width = px(760.0).min((viewport.width - px(40.0)).max(px(460.0)));
         v_flex()
             .id("form-backdrop")
             .absolute()
@@ -836,7 +918,8 @@ impl RuTermApp {
             .left(px(0.0))
             .size_full()
             .items_center()
-            .justify_center()
+            .justify_start()
+            .pt(px(56.0))
             .bg(rgpui::hsla(0.0, 0.0, 0.0, 0.45))
             .on_mouse_down(
                 MouseButton::Left,
@@ -845,15 +928,14 @@ impl RuTermApp {
             .child(
                 v_flex()
                     .id("host-form")
-                    .w(px(440.0))
+                    .w(dialog_width)
                     .max_h(max_height)
-                    .gap_3()
-                    .p_5()
-                    .rounded(px(8.0))
+                    .rounded(px(10.0))
                     .bg(pal.card_bg)
                     .border_1()
                     .border_color(pal.border)
                     .shadow_md()
+                    .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -863,612 +945,854 @@ impl RuTermApp {
                             .w_full()
                             .items_center()
                             .justify_between()
+                            .gap_3()
+                            .px_5()
+                            .pt_4()
+                            .pb_3()
                             .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(rgpui::FontWeight(600.0))
-                                    .child(if editing {
-                                        tr!(cx, "编辑主机")
-                                    } else {
-                                        tr!(cx, "新建主机")
-                                    }),
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(rgpui::FontWeight(600.0))
+                                            .child(if editing {
+                                                tr!(cx, "编辑主机")
+                                            } else {
+                                                tr!(cx, "新建主机")
+                                            }),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(pal.muted).child(if editing {
+                                            tr!(cx, "修改连接参数，保存后立即生效")
+                                        } else {
+                                            tr!(cx, "配置连接信息，保存后出现在主机列表")
+                                        }),
+                                    ),
                             )
                             .child(
                                 Button::new("close-form")
                                     .label("×")
                                     .ghost()
+                                    .compact()
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel_form(cx))),
                             ),
                     )
+                    .child(self.render_protocol_tabs(cx, form, &pal))
                     .child(
-                        v_flex()
-                            .id("host-form-fields")
-                            .h(fields_height)
-                            .flex_shrink_0()
-                            .gap_2()
-                            .overflow_y_scrollbar()
-                            .child({
-                                // 协议分段：终端（SSH / Telnet / 裸 TCP / WebSocket / 串口）
-                                // 与远程桌面（RDP / VNC）共用同一张卡片，放不下自动换行。
-                                // 切换时若端口仍是旧协议的默认值，顺带换成新协议默认端口
-                                // （没有默认端口的协议不覆盖，让用户自己填）。
-                                let options = [
-                                    ProtocolKind::Ssh,
-                                    ProtocolKind::Telnet,
-                                    ProtocolKind::Tcp,
-                                    ProtocolKind::Ws,
-                                    ProtocolKind::Serial,
-                                    ProtocolKind::Rdp,
-                                    ProtocolKind::Vnc,
-                                ];
-                                v_flex()
-                                    .gap_1()
-                                    .child(div().text_sm().child(tr!(cx, "协议")))
-                                    .child(h_flex().flex_wrap().gap_2().children(
-                                        options.into_iter().map(|option| {
-                                            let is_selected = form.protocol == option;
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "protocol-{}",
-                                                    option.label()
-                                                )))
-                                                .px_3()
-                                                .py_1()
-                                                .rounded(px(5.0))
-                                                .text_sm()
-                                                .cursor_pointer()
-                                                .bg(if is_selected {
-                                                    pal.accent
-                                                } else {
-                                                    pal.segment_bg
-                                                })
-                                                .text_color(if is_selected {
-                                                    cx.theme().primary_foreground
-                                                } else {
-                                                    pal.text
-                                                })
-                                                .when(is_selected, |this| {
-                                                    this.font_weight(FontWeight::BOLD)
-                                                })
-                                                .child(option.label())
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        let Some(form) = this.new_host.as_mut()
-                                                        else {
-                                                            return;
-                                                        };
-                                                        if form.protocol == option {
-                                                            return;
-                                                        }
-                                                        let previous = form
-                                                            .protocol
-                                                            .default_port()
-                                                            .to_string();
-                                                        let next_port = option.default_port();
-                                                        let port_now = form
-                                                            .port
-                                                            .read(cx)
-                                                            .value()
-                                                            .trim()
-                                                            .to_string();
-                                                        form.protocol = option;
-                                                        // 没有默认端口的协议（裸 TCP 必填、
-                                                        // 串口无端口）不覆盖现有输入。
-                                                        if next_port != 0 && port_now == previous {
-                                                            form.port.update(cx, |state, cx| {
-                                                                state.set_value(
-                                                                    next_port.to_string(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                        },
-                                    )))
-                            })
-                            .child(labeled_field(tr!(cx, "展示名"), &form.name, &pal))
-                            .child(labeled_field(
-                                // 串口没有主机地址：host 字段装的是设备路径。
-                                if protocol == ProtocolKind::Serial {
-                                    tr!(cx, "设备路径")
-                                } else {
-                                    tr!(cx, "主机地址")
-                                },
-                                &form.host,
-                                &pal,
-                            ))
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .when(protocol != ProtocolKind::Serial, |this| {
-                                        this.child(div().flex_1().child(labeled_field(
-                                            tr!(cx, "端口"),
-                                            &form.port,
-                                            &pal,
-                                        )))
-                                    })
-                                    // Telnet / VNC 的登录名在会话内交互输入，表单里没有对应字段。
-                                    .when(
-                                        matches!(protocol, ProtocolKind::Ssh | ProtocolKind::Rdp),
-                                        |this| {
-                                            this.child(div().flex_1().child(labeled_field(
-                                                tr!(cx, "用户名"),
-                                                &form.user,
-                                                &pal,
-                                            )))
-                                        },
-                                    ),
-                            )
-                            // 串口参数（MobaXterm 串口会话同款字段），默认 115200 8-N-1。
-                            .when(protocol == ProtocolKind::Serial, |this| {
-                                this.child(serial_params_block(cx, form))
-                            })
-                            // WebSocket 路径与 TLS：普通 TCP 字段表达不了这两项。
-                            .when(protocol == ProtocolKind::Ws, |this| {
-                                this.child(
-                                    v_flex()
-                                        .gap_2()
-                                        .child(labeled_field(
-                                            tr!(cx, "URL 路径"),
-                                            &form.ws_path,
-                                            &pal,
-                                        ))
-                                        .child(ws_tls_row(cx, form, &pal)),
-                                )
-                            })
-                            // SSH 的 X11 转发开关（远端 GUI 窗口转发到本机）。
-                            .when(protocol == ProtocolKind::Ssh, |this| {
-                                this.child(x11_forward_row(cx, form, &pal))
-                            })
-                            // 桌面协议密码：已保存的密码一律不回填显示（与「修改参数」一致）。
-                            // 这里输入的是「新密码」，留空保存＝沿用已保存的密码。
-                            .when(
-                                matches!(protocol, ProtocolKind::Rdp | ProtocolKind::Vnc),
-                                |this| {
-                                    this.child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(div().text_sm().child(tr!(cx, "密码")))
-                                                    .child(
-                                                        h_flex()
-                                                            .id("save-desktop-password")
-                                                            .gap_2()
-                                                            .items_center()
-                                                            .when(self.vault.is_some(), |this| {
-                                                                this.cursor_pointer().on_click(
-                                                                    cx.listener(|this, _, _, cx| {
-                                                                        if let Some(form) =
-                                                                            this.new_host.as_mut()
-                                                                        {
-                                                                            form.save_secret =
-                                                                                !form.save_secret;
-                                                                            cx.notify();
-                                                                        }
-                                                                    }),
-                                                                )
-                                                            })
-                                                            .child(
-                                                                div().text_xs().text_color(
-                                                                    if self.vault.is_none() {
-                                                                        pal.muted
-                                                                    } else if save_checked {
-                                                                        pal.text
-                                                                    } else {
-                                                                        pal.muted
-                                                                    },
-                                                                )
-                                                                .child(if self.vault.is_some() {
-                                                                    if save_checked {
-                                                                        tr!(cx, "☑ 保存密码到加密库")
-                                                                    } else {
-                                                                        tr!(cx, "☐ 保存密码到加密库")
-                                                                    }
-                                                                } else {
-                                                                    tr!(cx, "密码仅本次内存持有")
-                                                                }),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(styled_input(
-                                                Input::new(&form.password)
-                                                    .content_type(InputContentType::Password)
-                                                    .mask_toggle(),
-                                                &pal,
-                                            )),
-                                    )
-                                },
-                            )
-                            // 分组 / 跳板机并排一行：两项都是可选的下拉，各占一半宽度，
-                            // 省下的竖向空间留给私钥字段。
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child({
-                                        // 分组选择：新建时默认未分组（从分组右键进入则预选该组），
-                                        // 编辑时预填原归属；保存即落到这里选中的组。
-                                        let mut options: Vec<SharedString> =
-                                            vec![SharedString::from(UNGROUPED)];
-                                        options.extend(
-                                            self.sidebar
-                                                .names()
-                                                .map(|name| SharedString::from(name.to_string())),
-                                        );
-                                        let selected = form
-                                            .group
-                                            .as_ref()
-                                            .and_then(|group| {
-                                                options.iter().position(|option| option == group)
-                                            })
-                                            .or(Some(0));
-                                        let change_options = options.clone();
-                                        let entity = cx.entity();
-                                        div().flex_1().child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(div().text_sm().child(tr!(cx, "分组")))
-                                                .child(
-                                                    Select::new(options)
-                                                        .id("host-group")
-                                                        .selected(selected)
-                                                        .w_full()
-                                                        .on_change(
-                                                            move |index, _name, _window, cx| {
-                                                                let group = if index == 0 {
-                                                                    None
-                                                                } else {
-                                                                    change_options
-                                                                        .get(index)
-                                                                        .cloned()
-                                                                };
-                                                                entity.update(cx, |this, cx| {
-                                                                    if let Some(form) =
-                                                                        this.new_host.as_mut()
-                                                                    {
-                                                                        form.group = group;
-                                                                        cx.notify();
-                                                                    }
-                                                                });
-                                                            },
-                                                        ),
-                                                ),
-                                        )
-                                    })
-                                    .when(protocol == ProtocolKind::Ssh, |this| {
-                                        this.child({
-                                            // 跳板机选择：只列出可作为跳板的主机（排除自己与已挂跳板机的主机，
-                                            // 避免自环与多级链）。降级模式没有稳定的主机 id，只给「直连」。
-                                            let self_id = form
-                                                .editing
-                                                .and_then(|id| {
-                                                    self.hosts.iter().find(|host| host.id == id)
-                                                })
-                                                .map(|host| host.id);
-                                            let mut options: Vec<SharedString> =
-                                                vec![tr!(cx, "直连（无跳板机）")];
-                                            let mut ids: Vec<Option<i64>> = vec![None];
-                                            if self.vault.is_some() {
-                                                for host in &self.hosts {
-                                                    if Some(host.id) == self_id
-                                                        || host.proxy_jump.is_some()
-                                                    {
-                                                        continue;
-                                                    }
-                                                    let label = if host.name.trim().is_empty() {
-                                                        host.addr()
-                                                    } else {
-                                                        host.name.clone()
-                                                    };
-                                                    ids.push(Some(host.id));
-                                                    options.push(tr!(
-                                                        cx,
-                                                        "{name}（{addr}）",
-                                                        name = label,
-                                                        addr = host.addr()
-                                                    ));
-                                                }
-                                            }
-                                            let selected = form
-                                                .jump
-                                                .and_then(|id| {
-                                                    ids.iter().position(|item| *item == Some(id))
-                                                })
-                                                .or(Some(0));
-                                            let change_ids = ids.clone();
-                                            let entity = cx.entity();
-                                            div().flex_1().child(
-                                                v_flex()
-                                                    .gap_1()
-                                                    .child(div().text_sm().child(tr!(cx, "跳板机")))
-                                                    .child(
-                                                        Select::new(options)
-                                                            .id("host-jump")
-                                                            .selected(selected)
-                                                            .w_full()
-                                                            .on_change(
-                                                                move |index, _name, _window, cx| {
-                                                                    let jump = change_ids
-                                                                        .get(index)
-                                                                        .copied()
-                                                                        .flatten();
-                                                                    entity.update(
-                                                                        cx,
-                                                                        |this, cx| {
-                                                                            if let Some(form) = this
-                                                                                .new_host
-                                                                                .as_mut()
-                                                                            {
-                                                                                form.jump = jump;
-                                                                                cx.notify();
-                                                                            }
-                                                                        },
-                                                                    );
-                                                                },
-                                                            ),
-                                                    ),
-                                            )
-                                        })
-                                    }),
-                            )
-                            .when(protocol == ProtocolKind::Ssh, |this| {
-                                this.child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(div().text_sm().child(tr!(cx, "认证方式")))
-                                        .child(h_flex().gap_2().children(methods.into_iter().map(
-                                            |method| {
-                                                let auth_id = SharedString::from(format!(
-                                                    "auth-{}",
-                                                    auth_label(cx, method)
-                                                ));
-                                                let is_selected = method == selected;
-                                                div()
-                                                    .id(auth_id)
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded(px(5.0))
-                                                    .text_sm()
-                                                    .cursor_pointer()
-                                                    .bg(if is_selected {
-                                                        pal.accent
-                                                    } else {
-                                                        pal.segment_bg
-                                                    })
-                                                    // 选中段文字用主题的 primary_foreground（与主按钮同规则），
-                                                    // 否则强调色底上会沿用默认文字色导致看不清。
-                                                    .text_color(if is_selected {
-                                                        cx.theme().primary_foreground
-                                                    } else {
-                                                        pal.text
-                                                    })
-                                                    .when(is_selected, |this| {
-                                                        this.font_weight(FontWeight::BOLD)
-                                                    })
-                                                    .child(auth_label(cx, method))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(form) = this.new_host.as_mut() {
-                                                            form.auth = method;
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                            },
-                                        ))),
-                                )
-                            })
-                            // 私钥区块只在「私钥」认证下渲染：常驻占位会白撑两百多像素，
-                            // 默认窗口装不下。窗口更矮时由字段区自身滚动兜底。
-                            .when(
-                                protocol == ProtocolKind::Ssh
-                                    && selected == AuthMethod::IdentityFile,
-                                |this| {
-                                    this.child(
-                            v_flex()
-                                .gap_2()
-                            // 私钥来源：本地文件 / 内嵌加密库。两段切换不改变弹窗高度
-                            // （下方行数一致：路径行 ↔ 导入行）。
-                            .child({
-                                let inline_available = self.vault.is_some();
-                                let source_id =
-                                    |label: &str| SharedString::from(format!("key-source-{label}"));
-                                let seg = |label: &'static str, inline: bool| {
-                                    let is_selected = form.key_inline == inline;
-                                    let enabled = !inline || inline_available;
-                                    div()
-                                        .id(source_id(label))
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(5.0))
-                                        .text_sm()
-                                        .cursor_pointer()
-                                        .bg(if is_selected {
-                                            pal.accent
-                                        } else {
-                                            pal.segment_bg
-                                        })
-                                        .text_color(if is_selected {
-                                            cx.theme().primary_foreground
-                                        } else if enabled {
-                                            pal.text
-                                        } else {
-                                            pal.muted
-                                        })
-                                        .when(is_selected, |this| {
-                                            this.font_weight(FontWeight::BOLD)
-                                        })
-                                        .child(crate::i18n::translate(cx, label, &[]))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if inline && this.vault.is_none() {
-                                                this.status =
-                                                    tr!(cx, "内嵌私钥需要加密凭据库（当前不可用）");
-                                                cx.notify();
-                                                return;
-                                            }
-                                            if let Some(form) = this.new_host.as_mut() {
-                                                form.key_inline = inline;
-                                            }
-                                            cx.notify();
-                                        }))
-                                };
-                                v_flex()
-                                    .gap_1()
-                                    .child(div().text_sm().child(tr!(cx, "私钥来源")))
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(seg("本地文件", false))
-                                            .child(seg("内嵌到加密库", true)),
-                                    )
-                            })
-                            .when(!form.key_inline, |this| {
-                                this.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_end()
-                                        .child(div().flex_1().child(labeled_field(
-                                            tr!(cx, "私钥路径"),
-                                            &form.key_path,
-                                            &pal,
-                                        )))
-                                        .child(
-                                            Button::new("browse-key")
-                                                .label(tr!(cx, "浏览…"))
-                                                .ghost()
-                                                .flex_shrink_0()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.browse_key_path(cx);
-                                                })),
-                                        ),
-                                )
-                            })
-                            .when(form.key_inline, |this| {
-                                // 已导入的私钥只显示文件名与字节数，界面里绝不出现内容。
-                                let note = match (&form.key_label, &form.key_data) {
-                                    (Some(name), Some(pem)) => tr!(
-                                        cx,
-                                        "待保存：{name}（{bytes} 字节）",
-                                        name = name,
-                                        bytes = pem.len()
-                                    ),
-                                    _ if form.editing.is_some() => {
-                                        tr!(cx, "已内嵌在加密库（重新导入可替换）")
-                                    }
-                                    _ => tr!(cx, "尚未导入私钥"),
-                                };
-                                this.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_sm()
-                                                .text_color(pal.muted)
-                                                .truncate()
-                                                .child(note),
-                                        )
-                                        .child(
-                                            Button::new("import-key")
-                                                .label(tr!(cx, "导入私钥…"))
-                                                .ghost()
-                                                .flex_shrink_0()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.import_inline_key(cx);
-                                                })),
-                                        ),
-                                )
-                            })
+                        h_flex()
+                            .w_full()
+                            .h(body_height)
+                            .min_h_0()
+                            .child(self.render_form_nav(cx, form, sections, section, &pal))
                             .child(
                                 v_flex()
-                                    .gap_1()
-                                    .child(
-                                        // 「保存口令」勾选与标签同排，省下一整行高度；
-                                        // 库不可用时只留"仅本次内存持有"的灰字提示。
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(div().text_sm().child(tr!(cx, "私钥口令")))
-                                            .child(
-                                                h_flex()
-                                                    .id("save-passphrase")
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .when(self.vault.is_some(), |this| {
-                                                        this.cursor_pointer().on_click(
-                                                            cx.listener(|this, _, _, cx| {
-                                                                if let Some(form) =
-                                                                    this.new_host.as_mut()
-                                                                {
-                                                                    form.save_secret =
-                                                                        !form.save_secret;
-                                                                    cx.notify();
-                                                                }
-                                                            }),
-                                                        )
-                                                    })
-                                                    .child(div().text_xs().text_color(
-                                                        if self.vault.is_none() {
-                                                            pal.muted
-                                                        } else if save_checked {
-                                                            pal.text
-                                                        } else {
-                                                            pal.muted
-                                                        },
-                                                    ).child(
-                                                        if self.vault.is_some() {
-                                                            if save_checked {
-                                                                tr!(cx, "☑ 保存口令到加密库")
-                                                            } else {
-                                                                tr!(cx, "☐ 保存口令到加密库")
-                                                            }
-                                                        } else {
-                                                            tr!(cx, "口令仅本次内存持有")
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(styled_input(
-                                        Input::new(&form.passphrase)
-                                            // 口令长且没有回显机会，给就地显隐切换；掩码状态记在
-                                            // 这个 InputState 上，表单关掉即重置。
-                                            .content_type(InputContentType::Password)
-                                            .mask_toggle(),
-                                        &pal,
-                                    )),
-                            ),
-                        )
-                                },
+                                    .id("host-form-fields")
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .p_4()
+                                    .child(self.render_form_section(cx, form, section, &pal)),
                             ),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
-                            .justify_end()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_5()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(pal.border)
                             .child(
-                                Button::new("save-host")
-                                    .label(if editing {
-                                        tr!(cx, "保存修改")
-                                    } else {
-                                        tr!(cx, "保存")
-                                    })
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_form(cx))),
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child(tr!(cx, "凭据不会明文写入磁盘")),
                             )
                             .child(
-                                Button::new("cancel-host")
-                                    .label(tr!(cx, "取消"))
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_form(cx))),
+                                h_flex()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("cancel-host")
+                                            .label(tr!(cx, "取消"))
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_form(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("save-host")
+                                            .icon(IconName::CircleCheck)
+                                            .label(if editing {
+                                                tr!(cx, "保存修改")
+                                            } else {
+                                                tr!(cx, "保存")
+                                            })
+                                            .primary()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_form(cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// 顶部协议标签页：全部协议并排，带图标与选中态（WindTerm「新建会话」同款导航）。
+    fn render_protocol_tabs(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        pal: &Palette,
+    ) -> AnyElement {
+        const OPTIONS: [ProtocolKind; 7] = [
+            ProtocolKind::Ssh,
+            ProtocolKind::Telnet,
+            ProtocolKind::Tcp,
+            ProtocolKind::Ws,
+            ProtocolKind::Serial,
+            ProtocolKind::Rdp,
+            ProtocolKind::Vnc,
+        ];
+        h_flex()
+            .id("host-form-tabs")
+            .w_full()
+            .items_center()
+            .gap_1()
+            .px_4()
+            .pb_3()
+            .border_b_1()
+            .border_color(pal.border)
+            .children(OPTIONS.into_iter().map(|option| {
+                let selected = form.protocol == option;
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "protocol-{}",
+                        option.label()
+                    )))
+                    .px_3()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_sm()
+                    .bg(if selected {
+                        pal.accent
+                    } else {
+                        pal.segment_bg
+                    })
+                    .text_color(if selected {
+                        cx.theme().primary_foreground
+                    } else {
+                        pal.text
+                    })
+                    .when(selected, |this| this.font_weight(FontWeight::BOLD))
+                    .child(
+                        Icon::new(protocol_icon(option))
+                            .small()
+                            .text_color(if selected {
+                                cx.theme().primary_foreground
+                            } else {
+                                pal.muted
+                            }),
+                    )
+                    .child(option.label())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_form_protocol(option, window, cx);
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    /// 切换协议：端口仍是旧协议默认值时同步换成新协议默认端口；
+    /// 当前分栏不属于新协议时回到「会话」页。
+    fn switch_form_protocol(
+        &mut self,
+        option: ProtocolKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.new_host.as_mut() else {
+            return;
+        };
+        if form.protocol == option {
+            return;
+        }
+        let previous = form.protocol.default_port().to_string();
+        let next_port = option.default_port();
+        let port_now = form.port.read(cx).value().trim().to_string();
+        let host_placeholder = if option == ProtocolKind::Serial {
+            tr!(cx, "设备路径（COM3 / /dev/ttyUSB0）")
+        } else {
+            tr!(cx, "host 或 IP")
+        };
+        form.protocol = option;
+        // 地址占位文案随协议切换（串口填设备路径，其余填主机地址）。
+        form.host.update(cx, |state, cx| {
+            state.set_placeholder(host_placeholder, window, cx);
+        });
+        if option == ProtocolKind::Serial {
+            // 串口没有端口概念：清掉旧值，之后切到有默认端口的协议才能正确落到默认端口。
+            form.port.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        } else if next_port != 0
+            && (port_now == previous || port_now.is_empty() || port_now == "0")
+        {
+            // 端口仍是旧协议默认值（或空）时才联动；用户手填的端口保留。
+            form.port.update(cx, |state, cx| {
+                state.set_value(next_port.to_string(), window, cx);
+            });
+        }
+        if !FormSection::for_protocol(option).contains(&form.section) {
+            form.section = FormSection::Session;
+        }
+        cx.notify();
+    }
+
+    /// 左侧分栏导航：只列出当前协议可见的分栏，非默认配置带一个强调色圆点。
+    fn render_form_nav(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        sections: Vec<FormSection>,
+        active: FormSection,
+        pal: &Palette,
+    ) -> AnyElement {
+        v_flex()
+            .id("host-form-nav")
+            .w(px(168.0))
+            .flex_shrink_0()
+            .bg(pal.sidebar_bg)
+            .border_r_1()
+            .border_color(pal.border)
+            .p_2()
+            .gap_1()
+            .children(sections.into_iter().map(|section| {
+                let is_active = section == active;
+                let customized = section_has_custom(cx, form, section);
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "form-section-{}",
+                        section.label()
+                    )))
+                    .w_full()
+                    .px_2()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .when(is_active, |this| this.bg(pal.segment_bg))
+                    .text_color(if is_active { pal.text } else { pal.muted })
+                    .when(is_active, |this| this.font_weight(FontWeight(600.0)))
+                    .child(
+                        Icon::new(section.icon(form.protocol))
+                            .xsmall()
+                            .text_color(if is_active { pal.accent } else { pal.muted }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child(section_label(cx, section)),
+                    )
+                    .when(customized, |this| {
+                        this.child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(pal.accent),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(form) = this.new_host.as_mut() {
+                            form.section = section;
+                            cx.notify();
+                        }
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    fn render_form_section(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        section: FormSection,
+        pal: &Palette,
+    ) -> AnyElement {
+        match section {
+            FormSection::Session => self.render_session_section(cx, form, pal),
+            FormSection::Auth => self.render_auth_section(cx, form, pal),
+            FormSection::Terminal => self.render_terminal_section(cx, form, pal),
+            FormSection::Serial => self.render_serial_section(cx, form, pal),
+            FormSection::Ws => self.render_ws_section(cx, form, pal),
+        }
+    }
+
+    /// 会话分栏：展示名、地址、端口 / 用户名、桌面密码、分组 / 跳板机。
+    fn render_session_section(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        pal: &Palette,
+    ) -> AnyElement {
+        let protocol = form.protocol;
+        let mut column = v_flex()
+            .gap_3()
+            .child(section_header(
+                tr!(cx, "会话"),
+                protocol_hint(cx, protocol),
+                pal,
+            ))
+            .child(labeled_field(tr!(cx, "展示名"), &form.name, pal))
+            .child(labeled_field(
+                if protocol == ProtocolKind::Serial {
+                    tr!(cx, "设备路径")
+                } else {
+                    tr!(cx, "主机地址")
+                },
+                &form.host,
+                pal,
+            ))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .when(protocol != ProtocolKind::Serial, |this| {
+                        this.child(div().flex_1().child(labeled_field(
+                            tr!(cx, "端口"),
+                            &form.port,
+                            pal,
+                        )))
+                    })
+                    .when(matches!(protocol, ProtocolKind::Ssh | ProtocolKind::Rdp), |this| {
+                        this.child(div().flex_1().child(labeled_field(
+                            tr!(cx, "用户名"),
+                            &form.user,
+                            pal,
+                        )))
+                    }),
+            );
+        if matches!(protocol, ProtocolKind::Rdp | ProtocolKind::Vnc) {
+            column = column.child(desktop_password_block(
+                cx,
+                self.vault.is_some(),
+                form,
+                pal,
+            ));
+        }
+        column
+            .child(self.render_group_jump_row(cx, form, protocol))
+            .into_any_element()
+    }
+
+    /// 分组 / 跳板机并排一行（跳板机仅 SSH 可见）。
+    fn render_group_jump_row(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        protocol: ProtocolKind,
+    ) -> AnyElement {
+        h_flex()
+            .gap_2()
+            .child({
+                let mut options: Vec<SharedString> = vec![SharedString::from(UNGROUPED)];
+                options.extend(
+                    self.sidebar
+                        .names()
+                        .map(|name| SharedString::from(name.to_string())),
+                );
+                let selected = form
+                    .group
+                    .as_ref()
+                    .and_then(|group| options.iter().position(|option| option == group))
+                    .or(Some(0));
+                let change_options = options.clone();
+                let entity = cx.entity();
+                div().flex_1().child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_sm().child(tr!(cx, "分组")))
+                        .child(
+                            Select::new(options)
+                                .id("host-group")
+                                .selected(selected)
+                                .w_full()
+                                .on_change(move |index, _name, _window, cx| {
+                                    let group = if index == 0 {
+                                        None
+                                    } else {
+                                        change_options.get(index).cloned()
+                                    };
+                                    entity.update(cx, |this, cx| {
+                                        if let Some(form) = this.new_host.as_mut() {
+                                            form.group = group;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+            })
+            .when(protocol == ProtocolKind::Ssh, |this| {
+                this.child({
+                    // 跳板机：排除自己与已挂跳板机的主机（避免自环与多级链）；
+                    // 降级模式没有稳定主机 id，只给「直连」。
+                    let self_id = form
+                        .editing
+                        .and_then(|id| self.hosts.iter().find(|host| host.id == id))
+                        .map(|host| host.id);
+                    let mut options: Vec<SharedString> = vec![tr!(cx, "直连（无跳板机）")];
+                    let mut ids: Vec<Option<i64>> = vec![None];
+                    if self.vault.is_some() {
+                        for host in &self.hosts {
+                            if Some(host.id) == self_id || host.proxy_jump.is_some() {
+                                continue;
+                            }
+                            let label = if host.name.trim().is_empty() {
+                                host.addr()
+                            } else {
+                                host.name.clone()
+                            };
+                            ids.push(Some(host.id));
+                            options.push(tr!(
+                                cx,
+                                "{name}（{addr}）",
+                                name = label,
+                                addr = host.addr()
+                            ));
+                        }
+                    }
+                    let selected = form
+                        .jump
+                        .and_then(|id| ids.iter().position(|item| *item == Some(id)))
+                        .or(Some(0));
+                    let change_ids = ids.clone();
+                    let entity = cx.entity();
+                    div().flex_1().child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child(tr!(cx, "跳板机")))
+                            .child(
+                                Select::new(options)
+                                    .id("host-jump")
+                                    .selected(selected)
+                                    .w_full()
+                                    .on_change(move |index, _name, _window, cx| {
+                                        let jump = change_ids
+                                            .get(index)
+                                            .copied()
+                                            .flatten();
+                                        entity.update(cx, |this, cx| {
+                                            if let Some(form) = this.new_host.as_mut() {
+                                                form.jump = jump;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            ),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    /// 认证分栏（仅 SSH）：认证方式切换 + 私钥来源 / 路径 / 导入 / 口令。
+    fn render_auth_section(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        pal: &Palette,
+    ) -> AnyElement {
+        let methods = [
+            AuthMethod::Agent,
+            AuthMethod::IdentityFile,
+            AuthMethod::Password,
+        ];
+        let selected = form.auth;
+        let save_checked = form.save_secret;
+        let mut column = v_flex()
+            .gap_3()
+            .child(section_header(
+                tr!(cx, "认证"),
+                tr!(cx, "选择 SSH 认证方式；私钥与口令只在保存后写入本地加密凭据库，绝不落明文"),
+                pal,
+            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child(tr!(cx, "认证方式")))
+                    .child(h_flex().gap_2().children(methods.into_iter().map(
+                        |method| {
+                            let auth_id = SharedString::from(format!(
+                                "auth-{}",
+                                auth_label(cx, method)
+                            ));
+                            let is_selected = method == selected;
+                            div()
+                                .id(auth_id)
+                                .px_3()
+                                .py_1()
+                                .rounded(px(5.0))
+                                .text_sm()
+                                .cursor_pointer()
+                                .bg(if is_selected {
+                                    pal.accent
+                                } else {
+                                    pal.segment_bg
+                                })
+                                // 选中段文字用主题的 primary_foreground（与主按钮同规则），
+                                // 否则强调色底上会沿用默认文字色导致看不清。
+                                .text_color(if is_selected {
+                                    cx.theme().primary_foreground
+                                } else {
+                                    pal.text
+                                })
+                                .when(is_selected, |this| {
+                                    this.font_weight(FontWeight::BOLD)
+                                })
+                                .child(auth_label(cx, method))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(form) = this.new_host.as_mut() {
+                                        form.auth = method;
+                                    }
+                                    cx.notify();
+                                }))
+                        },
+                    ))),
+            );
+        if selected != AuthMethod::IdentityFile {
+            return column.into_any_element();
+        }
+        // 私钥来源：本地文件 / 内嵌加密库。两段切换不改变行数（路径行 ↔ 导入行）。
+        let source_block = {
+            let inline_available = self.vault.is_some();
+            let source_id = |label: &str| SharedString::from(format!("key-source-{label}"));
+            let seg = |label: &'static str, inline: bool| {
+                let is_selected = form.key_inline == inline;
+                let enabled = !inline || inline_available;
+                div()
+                    .id(source_id(label))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(5.0))
+                    .text_sm()
+                    .cursor_pointer()
+                    .bg(if is_selected {
+                        pal.accent
+                    } else {
+                        pal.segment_bg
+                    })
+                    .text_color(if is_selected {
+                        cx.theme().primary_foreground
+                    } else if enabled {
+                        pal.text
+                    } else {
+                        pal.muted
+                    })
+                    .when(is_selected, |this| this.font_weight(FontWeight::BOLD))
+                    .child(crate::i18n::translate(cx, label, &[]))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if inline && this.vault.is_none() {
+                            this.status = tr!(cx, "内嵌私钥需要加密凭据库（当前不可用）");
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(form) = this.new_host.as_mut() {
+                            form.key_inline = inline;
+                        }
+                        cx.notify();
+                    }))
+            };
+            v_flex()
+                .gap_1()
+                .child(div().text_sm().child(tr!(cx, "私钥来源")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(seg("本地文件", false))
+                        .child(seg("内嵌到加密库", true)),
+                )
+        };
+        column = column.child(source_block);
+        if !form.key_inline {
+            column = column.child(
+                h_flex()
+                    .gap_2()
+                    .items_end()
+                    .child(div().flex_1().child(labeled_field(
+                        tr!(cx, "私钥路径"),
+                        &form.key_path,
+                        pal,
+                    )))
+                    .child(
+                        Button::new("browse-key")
+                            .label(tr!(cx, "浏览…"))
+                            .ghost()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.browse_key_path(cx);
+                            })),
+                    ),
+            );
+        } else {
+            // 已导入的私钥只显示文件名与字节数，界面里绝不出现内容。
+            let note = match (&form.key_label, &form.key_data) {
+                (Some(name), Some(pem)) => tr!(
+                    cx,
+                    "待保存：{name}（{bytes} 字节）",
+                    name = name,
+                    bytes = pem.len()
+                ),
+                _ if form.editing.is_some() => {
+                    tr!(cx, "已内嵌在加密库（重新导入可替换）")
+                }
+                _ => tr!(cx, "尚未导入私钥"),
+            };
+            column = column.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(pal.muted)
+                            .truncate()
+                            .child(note),
+                    )
+                    .child(
+                        Button::new("import-key")
+                            .label(tr!(cx, "导入私钥…"))
+                            .ghost()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_inline_key(cx);
+                            })),
+                    ),
+            );
+        }
+        let vault_available = self.vault.is_some();
+        column
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_sm().child(tr!(cx, "私钥口令")))
+                            .child(
+                                h_flex()
+                                    .id("save-passphrase")
+                                    .gap_2()
+                                    .items_center()
+                                    .when(vault_available, |this| {
+                                        this.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                if let Some(form) = this.new_host.as_mut() {
+                                                    form.save_secret = !form.save_secret;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if !vault_available {
+                                                pal.muted
+                                            } else if save_checked {
+                                                pal.text
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .child(if vault_available {
+                                                if save_checked {
+                                                    tr!(cx, "☑ 保存口令到加密库")
+                                                } else {
+                                                    tr!(cx, "☐ 保存口令到加密库")
+                                                }
+                                            } else {
+                                                tr!(cx, "口令仅本次内存持有")
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(styled_input(
+                        Input::new(&form.passphrase)
+                            // 口令长且没有回显机会，给就地显隐切换；掩码状态记在
+                            // 这个 InputState 上，表单关掉即重置。
+                            .content_type(InputContentType::Password)
+                            .mask_toggle(),
+                        pal,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// 终端分栏（仅 SSH）：X11 转发等终端行为。
+    fn render_terminal_section(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        pal: &Palette,
+    ) -> AnyElement {
+        v_flex()
+            .gap_3()
+            .child(section_header(
+                tr!(cx, "终端"),
+                tr!(cx, "SSH 终端行为开关；默认保持精简，不改变远端 shell"),
+                pal,
+            ))
+            .child(x11_forward_row(cx, form, pal))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(tr!(
+                        cx,
+                        "开启 X11 转发后，远端 GUI 程序可把窗口转发到本机 X server（Windows 可用 VcXsrv / Xming，需以 -ac 启动）。"
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// 串口分栏（仅 Serial）：本机串口下拉 + 刷新 + 波特率 / 帧格式 / 流控。
+    fn render_serial_section(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        pal: &Palette,
+    ) -> AnyElement {
+        let options: Vec<SharedString> = std::iter::once(tr!(cx, "手动输入…"))
+            .chain(
+                form.serial_ports
+                    .iter()
+                    .cloned()
+                    .map(SharedString::from),
+            )
+            .collect();
+        let current = form.host.read(cx).value().trim().to_string();
+        let selected = form
+            .serial_ports
+            .iter()
+            .position(|port| *port == current)
+            .map(|index| index + 1);
+        let ports = form.serial_ports.clone();
+        let host_input = form.host.clone();
+        let entity = cx.entity();
+        let picker = h_flex()
+            .gap_2()
+            .items_end()
+            .child(
+                div().flex_1().child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_sm().child(tr!(cx, "检测到的串口")))
+                        .child(
+                            Select::new(options)
+                                .id("serial-port")
+                                .selected(selected)
+                                .w_full()
+                                .on_change(move |index, _name, window, cx| {
+                                    let Some(port) = (index > 0)
+                                        .then(|| ports.get(index - 1).cloned())
+                                        .flatten()
+                                    else {
+                                        return;
+                                    };
+                                    host_input.update(cx, |state, cx| {
+                                        state.set_value(port.clone(), window, cx);
+                                    });
+                                    entity.update(cx, |_, cx| cx.notify());
+                                }),
+                        ),
+                ),
+            )
+            .child(
+                Button::new("refresh-serial-ports")
+                    .label(tr!(cx, "刷新"))
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(form) = this.new_host.as_mut() {
+                            form.serial_ports = crate::protocols::serial::available_ports();
+                            cx.notify();
+                        }
+                    })),
+            );
+        let mut column = v_flex()
+            .gap_3()
+            .child(section_header(
+                tr!(cx, "串口"),
+                tr!(cx, "连接本机串口设备（COM 口 / USB 转串口），用于路由器、开发板 Console 等"),
+                pal,
+            ))
+            .child(picker);
+        if form.serial_ports.is_empty() {
+            column = column.child(
+                div().text_xs().text_color(pal.muted).child(tr!(
+                    cx,
+                    "未检测到串口，可在「会话」页手动填写设备路径（如 COM3 / /dev/ttyUSB0）"
+                )),
+            );
+        }
+        column
+            .child(serial_params_block(cx, form))
+            .into_any_element()
+    }
+
+    /// WebSocket 分栏（仅 WS）：对端类型、URL 路径、TLS。
+    fn render_ws_section(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        pal: &Palette,
+    ) -> AnyElement {
+        const MODES: [WsMode; 4] = [WsMode::Auto, WsMode::Raw, WsMode::Ttyd, WsMode::Gotty];
+        let labels: Vec<SharedString> = MODES
+            .iter()
+            .map(|mode| ws_mode_label(cx, *mode))
+            .collect();
+        let selected = MODES
+            .iter()
+            .position(|mode| *mode == form.ws_mode)
+            .unwrap_or(0);
+        v_flex()
+            .gap_3()
+            .child(section_header(
+                tr!(cx, "WebSocket"),
+                tr!(cx, "连接远程 Web 终端网关（ttyd / GoTTY）或自定义 WebSocket 后端"),
+                pal,
+            ))
+            .child(labeled_select(
+                cx,
+                "ws-mode",
+                tr!(cx, "对端类型"),
+                labels,
+                selected,
+                move |index, form| {
+                    form.ws_mode = MODES.get(index).copied().unwrap_or_default();
+                },
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(ws_mode_hint(cx, form.ws_mode)),
+            )
+            .child(labeled_field(tr!(cx, "URL 路径"), &form.ws_path, pal))
+            .child(ws_tls_row(cx, form, pal))
             .into_any_element()
     }
 
@@ -1614,6 +1938,215 @@ impl RuTermApp {
         })
         .detach();
     }
+}
+
+/// 估算当前分栏的字段区内容高度，让字段少的分栏不被撑成整屏空白。
+///
+/// 数值按控件尺寸向上取整：一行带标签输入框约 58–62，下拉 / 分段行约 54。
+/// 估算偏大几像素只会多点空白，偏小才需要滚动，因此宁可略宽松。
+fn estimated_section_height(protocol: ProtocolKind, auth: AuthMethod, section: FormSection) -> f32 {
+    const HEAD: f32 = 56.0; // 分栏标题 + 说明
+    const ROW: f32 = 66.0; // 单行字段（标签 + 输入控件 + 间距）
+    const PAD: f32 = 32.0; // 字段区上下内边距
+
+    let rows: f32 = match section {
+        FormSection::Session => {
+            let mut rows = 3.0; // 展示名 / 地址 / 端口（或设备）行
+            if protocol != ProtocolKind::Serial {
+                rows += 0.0; // 用户名与端口同行
+            }
+            if matches!(protocol, ProtocolKind::Rdp | ProtocolKind::Vnc) {
+                rows += 1.1; // 密码输入 + 保存勾选
+            }
+            rows += 1.0; // 分组 / 跳板机
+            rows
+        }
+        FormSection::Auth => {
+            let mut rows = 1.2; // 认证方式标签 + 分段按钮
+            if auth == AuthMethod::IdentityFile {
+                rows += 4.6; // 私钥来源 / 路径或导入 / 口令 / 保存勾选
+            }
+            rows
+        }
+        FormSection::Terminal => 1.8,
+        FormSection::Serial => 4.8, // 串口下拉 + 三排串口参数
+        FormSection::Ws => 3.6,     // 对端类型 + 说明 + 路径 + TLS
+    };
+    (HEAD + PAD + rows * ROW).max(140.0)
+}
+
+/// 分栏标题 + 一行说明（WindTerm 表单页顶部同款结构）。
+fn section_header(
+    title: SharedString,
+    description: SharedString,
+    pal: &Palette,
+) -> AnyElement {
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight(600.0))
+                .child(title),
+        )
+        .child(div().text_xs().text_color(pal.muted).child(description))
+        .into_any_element()
+}
+
+/// 左侧导航分栏名（走翻译表；写成字面量便于词条覆盖测试收集）。
+fn section_label(cx: &Context<RuTermApp>, section: FormSection) -> SharedString {
+    match section {
+        FormSection::Session => tr!(cx, "会话"),
+        FormSection::Auth => tr!(cx, "认证"),
+        FormSection::Terminal => tr!(cx, "终端"),
+        FormSection::Serial => tr!(cx, "串口"),
+        FormSection::Ws => tr!(cx, "WebSocket"),
+    }
+}
+
+/// 协议说明：说明 TCP / WS / 串口分别连什么，避免被误当成"测试端口"。
+fn protocol_hint(cx: &Context<RuTermApp>, protocol: ProtocolKind) -> SharedString {
+    match protocol {
+        ProtocolKind::Ssh => tr!(cx, "SSH：加密远程终端与 SFTP 文件传输"),
+        ProtocolKind::Telnet => tr!(cx, "Telnet：明文远程终端"),
+        ProtocolKind::Tcp => tr!(
+            cx,
+            "裸 TCP：直连远程主机的任意端口，不叠加协议协商（串口服务器、自定义服务等）"
+        ),
+        ProtocolKind::Ws => tr!(
+            cx,
+            "WebSocket：连接远程 Web 终端网关（ttyd / GoTTY）或 WebSocket 后端"
+        ),
+        ProtocolKind::Serial => tr!(
+            cx,
+            "串口：连接本机 COM 口 / USB 转串口设备（路由器、开发板 Console）"
+        ),
+        ProtocolKind::Rdp => tr!(cx, "RDP：Windows 远程桌面"),
+        ProtocolKind::Vnc => tr!(cx, "VNC：跨平台远程桌面"),
+    }
+}
+
+/// WebSocket 对端类型下拉标签。
+fn ws_mode_label(cx: &Context<RuTermApp>, mode: WsMode) -> SharedString {
+    match mode {
+        WsMode::Auto => tr!(cx, "自动识别"),
+        WsMode::Raw => tr!(cx, "原始字节"),
+        WsMode::Ttyd => SharedString::from("ttyd"),
+        WsMode::Gotty => SharedString::from("GoTTY"),
+    }
+}
+
+/// WebSocket 对端类型说明。
+fn ws_mode_hint(cx: &Context<RuTermApp>, mode: WsMode) -> SharedString {
+    match mode {
+        WsMode::Auto => tr!(
+            cx,
+            "自动识别：按服务端回选子协议进入 ttyd / GoTTY，否则按原始字节收发（路径留空先试 /ws，再试 /）"
+        ),
+        WsMode::Raw => tr!(
+            cx,
+            "原始字节：帧内容原样收发，适合 websockify 或自建 WebSocket 后端"
+        ),
+        WsMode::Ttyd => tr!(
+            cx,
+            "ttyd：首条 JSON 初始化；输入以 '0' 开头、窗口尺寸以 '1' 开头，服务端 '0' 帧为输出（默认路径 /ws）"
+        ),
+        WsMode::Gotty => tr!(
+            cx,
+            "GoTTY：输入以 '1' 开头、窗口尺寸以 '3' 开头，服务端 '1' 帧为 base64 输出（默认路径 /ws）"
+        ),
+    }
+}
+
+/// 分栏是否有非默认配置：导航项右侧显示小圆点提示。
+fn section_has_custom(cx: &Context<RuTermApp>, form: &NewHostForm, section: FormSection) -> bool {
+    match section {
+        FormSection::Session => false,
+        FormSection::Auth => {
+            form.auth != AuthMethod::Agent
+                || (form.auth == AuthMethod::IdentityFile
+                    && (form.key_inline
+                        || !form.key_path.read(cx).value().trim().is_empty()
+                        || !form.passphrase.read(cx).value().trim().is_empty()))
+        }
+        FormSection::Terminal => form.x11_forward,
+        FormSection::Serial => {
+            SerialParams {
+                baud: form.baud,
+                data_bits: form.data_bits,
+                parity: form.parity,
+                stop_bits: form.stop_bits,
+                flow: form.flow,
+            } != SerialParams::default()
+        }
+        FormSection::Ws => {
+            form.ws_mode != WsMode::Auto
+                || form.ws_tls
+                || !form.ws_path.read(cx).value().trim().is_empty()
+        }
+    }
+}
+
+/// 桌面协议（RDP / VNC）的密码输入块：不回填已保存密码，勾选决定是否写入加密库。
+fn desktop_password_block(
+    cx: &Context<RuTermApp>,
+    vault_available: bool,
+    form: &NewHostForm,
+    pal: &Palette,
+) -> AnyElement {
+    let save_checked = form.save_secret;
+    v_flex()
+        .gap_1()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().child(tr!(cx, "密码")))
+                .child(
+                    h_flex()
+                        .id("save-desktop-password")
+                        .gap_2()
+                        .items_center()
+                        .when(vault_available, |this| {
+                            this.cursor_pointer().on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if let Some(form) = this.new_host.as_mut() {
+                                        form.save_secret = !form.save_secret;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if !vault_available {
+                                    pal.muted
+                                } else if save_checked {
+                                    pal.text
+                                } else {
+                                    pal.muted
+                                })
+                                .child(if vault_available {
+                                    if save_checked {
+                                        tr!(cx, "☑ 保存密码到加密库")
+                                    } else {
+                                        tr!(cx, "☐ 保存密码到加密库")
+                                    }
+                                } else {
+                                    tr!(cx, "密码仅本次内存持有")
+                                }),
+                        ),
+                ),
+        )
+        .child(styled_input(
+            Input::new(&form.password)
+                .content_type(InputContentType::Password)
+                .mask_toggle(),
+            pal,
+        ))
+        .into_any_element()
 }
 
 /// 带标签的下拉选择，选中值经 `pick` 写回表单（表单实体内按 id 重新取用，

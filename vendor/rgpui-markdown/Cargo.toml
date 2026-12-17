@@ -1,0 +1,18 @@
+[package]
+name = "rgpui-markdown"
+description = "rgpui 的 Markdown 渲染组件库（RuTerm 本地补丁副本）"
+publish = false
+license = "Apache-2.0"
+version = "1.9.0"
+edition = "2024"
+
+[features]
+default = []
+# 以下特性依赖未随副本引入，保持空特性只为让源码里的 cfg 分支能被正常识别。
+latex = []
+mermaid = []
+syntax-highlight = []
+
+[dependencies]
+rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+pulldown-cmark = "0.13.6"

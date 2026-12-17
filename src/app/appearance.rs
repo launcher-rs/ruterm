@@ -2,11 +2,98 @@
 
 use rgpui::prelude::*;
 use rgpui::{AbsoluteLength, App, Context, Hsla, SharedString, Window, px};
+use rgpui::theme::{Theme, ThemeColor, ThemeMode, ThemeRegistry};
 use rgpui_term::{TextStyle, ThemeDefinition, ThemeManager};
 
 use crate::ToggleTheme;
 
 use super::*;
+
+/// 外观设置里直接展示的界面配色预设。
+/// 值是 rgpui 内置主题注册表里的名字；`dark` / `light` 代表默认暗色 / 亮色。
+/// 只挑有代表性的几套，色块由主题配置动态解析，不写死颜色。
+pub(super) const UI_THEME_PRESETS: &[&str] = &[
+    "dark",
+    "light",
+    "Tokyo Night",
+    "Catppuccin Mocha",
+    "Gruvbox Dark",
+    "Solarized Dark",
+    "Everforest Dark",
+    "Gruvbox Light",
+    "Catppuccin Latte",
+    "Solarized Light",
+];
+
+/// 把持久化的主题标识套到全局 `Theme`：旧版 `"dark"` / `"light"` 走默认主题，
+/// 其余按命名主题查找，找不到时回落到默认暗色。
+pub(crate) fn apply_ui_theme_name(name: &str, window: Option<&mut Window>, cx: &mut App) {
+    match name.trim() {
+        "light" => Theme::change(ThemeMode::Light, window, cx),
+        "dark" | "" => Theme::change(ThemeMode::Dark, window, cx),
+        other => {
+            if ThemeRegistry::global(cx).themes().contains_key(other) {
+                Theme::apply_named(other, window, cx);
+            } else {
+                Theme::change(ThemeMode::Dark, window, cx);
+            }
+        }
+    }
+}
+
+/// 当前生效主题的持久化标识：默认主题归一成 `"light"` / `"dark"`，其余用主题名。
+pub(super) fn ui_theme_key(cx: &App) -> String {
+    match cx.theme().theme_name().as_ref() {
+        "Default Light" => "light".to_string(),
+        "Default Dark" => "dark".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 解析 `#rrggbb` / `#rrggbbaa` 颜色；设计令牌名（如 `neutral-900`）返回 None 由调用方回退。
+fn parse_hex_color(value: &str) -> Option<Hsla> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    let rgb = u32::from_str_radix(&hex[..6], 16).ok()?;
+    Some(rgpui::rgb(rgb).into())
+}
+
+/// 预设配色的三个预览色块：背景 / 强调色 / 前景色。
+pub(super) fn ui_theme_swatches(cx: &App, key: &str) -> (Hsla, Hsla, Hsla) {
+    let registry = ThemeRegistry::global(cx);
+    let theme_name = match key {
+        "light" => "Default Light",
+        "dark" => "Default Dark",
+        other => other,
+    };
+    let Some(config) = registry.themes().get(theme_name) else {
+        let base = if cx.theme().is_dark() {
+            ThemeColor::dark()
+        } else {
+            ThemeColor::light()
+        };
+        return (base.background, base.primary, base.foreground);
+    };
+    let base = if config.mode.is_dark() {
+        ThemeColor::dark()
+    } else {
+        ThemeColor::light()
+    };
+    let colors = &config.colors;
+    let pick = |value: &Option<SharedString>, fallback: Hsla| {
+        value
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(fallback)
+    };
+    (
+        pick(&colors.background, base.background),
+        pick(&colors.primary, base.primary),
+        pick(&colors.foreground, base.foreground),
+    )
+}
 
 impl RuTermApp {
     /// 切换明暗主题：翻转当前模式后落到 `apply_theme`。
@@ -15,32 +102,38 @@ impl RuTermApp {
         self.apply_theme(!dark, window, cx);
     }
 
-    /// 设定明暗主题：翻转全局 Theme 模式并持久化，界面（含状态栏/按钮）随之重取配色。
+    /// 设定默认明暗主题（`dark` / `light`），并持久化；界面随之重取配色。
     pub(super) fn apply_theme(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = if dark {
-            rgpui::theme::ThemeMode::Dark
-        } else {
-            rgpui::theme::ThemeMode::Light
-        };
-        rgpui::theme::Theme::change(mode, Some(window), cx);
+        let key = if dark { "dark" } else { "light" };
+        apply_ui_theme_name(key, Some(window), cx);
+        self.persist_ui_theme(key, cx);
+        cx.notify();
+    }
+
+    /// 选用一套界面配色（默认暗/亮或内置命名主题），立即生效并持久化。
+    pub(super) fn set_ui_theme(&self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        apply_ui_theme_name(key, Some(window), cx);
+        self.persist_ui_theme(key, cx);
+        cx.notify();
+    }
+
+    /// 主题选择落库 + 启动镜像；加密库不可用时退回旧 settings.json。
+    fn persist_ui_theme(&self, key: &str, cx: &mut Context<Self>) {
         if let Some(vault) = self.vault.clone() {
-            let tag = if dark { "dark" } else { "light" };
-            let tag = SharedString::from(tag);
+            let value = SharedString::from(key.to_string());
             cx.spawn(async move |_, _| {
-                if let Err(error) = vault.set_setting("theme", &tag).await {
+                if let Err(error) = vault.set_setting("theme", &value).await {
                     log::warn!("写入库内主题失败: {error}");
                 }
             })
             .detach();
         } else {
-            // 降级模式（无加密库）沿用旧 settings.json。
-            self.store.save_theme(dark);
+            self.store.save_theme_name(key);
         }
-        // 明暗主题不是秘密：同步写入启动镜像，锁库时首帧也能直接用上次主题。
+        // 主题不是秘密：同步写入启动镜像，锁库时首帧也能直接用上次配色。
         if self.vault.is_some() {
-            self.store.save_theme_mirror(dark);
+            self.store.save_theme_mirror(key);
         }
-        cx.notify();
     }
 
     /// 切换界面语言：改全局 i18n 管理器、持久化后整体重绘。
