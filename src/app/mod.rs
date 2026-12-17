@@ -620,6 +620,16 @@ impl RuTermApp {
         app.watch_readout(cx);
         // 终端内命令补全：按键跟踪也必须在动作分发之前，否则 Tab / Enter 会先到终端。
         Self::install_completion_interceptor(cx);
+        // 远程桌面键盘捕获：同样必须在动作分发之前。画面上的 capture_key_down
+        // 属于 capture listener，晚于 Root 的 Tab→focus_next binding，Tab 会被
+        // 当成焦点切换键吃掉、还把桌面 capture 清掉（连两台时尤为明显）。
+        let this = cx.entity().downgrade();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if let Some(entity) = this.upgrade() {
+                entity.update(cx, |this, cx| this.intercept_desktop_key(event, window, cx));
+            }
+        })
+        .detach();
         app.boot_vault(window, cx);
         // 启动档 shell 只有几个，图标走 shell 缓存、毫秒级，直接在主线程取好再进列表。
         app.refresh_shell_icons();

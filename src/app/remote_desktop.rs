@@ -1841,6 +1841,73 @@ impl RuTermApp {
         self.desktop_key(id, &event.keystroke, true, cx);
     }
 
+    /// 全局按键拦截（`intercept_keystrokes`）：桌面捕获时把按键直接送给远端。
+    ///
+    /// rgpui 的派发顺序是 **intercept → binding action → capture listener**。画面
+    /// 原先靠 `capture_key_down`（capture listener）转发，但 Root 上的 `Tab →
+    /// focus_next` binding 在它之前执行：Tab 先被当成焦点切换键，焦点一离开画面
+    /// 就触发 `on_focus_out` 把 `capture_keys` 清掉，结果 Tab 既没送到远端，后续
+    /// 按键也全被 `!capture_keys` 挡掉（连两台主机、来回切标签时尤其明显）。
+    /// 只有在 intercept 层 `stop_propagation`，才能抢在 binding 之前拦住 Tab 等键。
+    pub(super) fn intercept_desktop_key(
+        &mut self,
+        event: &rgpui::KeystrokeEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_tab else {
+            return;
+        };
+        let (captured, protocol) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.desktop.as_ref())
+            .map(|d| {
+                (
+                    d.capture_keys && matches!(d.phase, DesktopPhase::Live),
+                    d.protocol,
+                )
+            })
+            .unwrap_or((false, Protocol::Rdp));
+        if !captured {
+            return;
+        }
+        // 抢在 Root 的 Tab / Ctrl+Tab 等全局 binding 之前掐断传播。
+        cx.stop_propagation();
+
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.release_desktop_keys(id);
+            self.status = tr!(cx, "已释放键盘，点击画面可重新捕获");
+            cx.notify();
+            return;
+        }
+        // VNC 的 Ctrl+V：先把本地文本推过去，再转发按键。
+        if protocol == Protocol::Vnc
+            && event.keystroke.key.eq_ignore_ascii_case("v")
+            && event.keystroke.modifiers.control
+        {
+            self.sync_vnc_clipboard(id, cx);
+        }
+        self.desktop_key(id, &event.keystroke, true, cx);
+    }
+
+    /// 释放某桌面的键盘捕获：抬起远端还按着的键鼠，清空本地修饰键状态。
+    fn release_desktop_keys(&mut self, id: usize) {
+        if let Some(desktop) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.desktop.as_mut())
+        {
+            desktop.send(Command::ReleaseAll);
+            desktop.modifiers = Modifiers::default();
+            desktop.capslock = false;
+            desktop.clear_buttons();
+            desktop.capture_keys = false;
+        }
+    }
+
     pub(super) fn desktop_key_up(
         &mut self,
         id: usize,
