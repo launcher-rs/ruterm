@@ -83,20 +83,26 @@
   对齐 MobaXterm 会话能力里我们缺的三类连接（MobaXterm 原生只有串口；裸 TCP 与
   WebSocket 是 PuTTY "Raw" 与 Web 终端网关场景，详见「MobaXterm 功能对照」一节）：
   - **串口**：`serialport` 同步 API，读在专用线程阻塞轮询（100ms 超时兼做停止标记
-    检查），写走 `try_clone` 出的独立句柄；打开即拉高 DTR / RTS（PuTTY / MobaXterm
-    同款行为）。参数 115200 8-N-1 默认，五项下拉与 MobaXterm 字段一致。
+    检查），写走 `try_clone` 出的独立句柄；打开即拉高 DTR，仅非硬件流控时拉高 RTS
+    （PuTTY / MobaXterm 同款行为）。参数 115200 8-N-1 默认，五项下拉与 MobaXterm
+    字段一致；表单自动枚举本机串口供下拉选择，也可手动输入设备路径。
   - **裸 TCP**：Telnet 去掉 IAC 的直通搬运。
   - **WebSocket**：`tokio-tungstenite`（native-tls 与 reqwest / IronRDP 同栈），
-    帧内容原样进出、Ping 自动回 Pong，wss 走 schannel。
+    帧内容原样进出、Ping 自动回 Pong，wss 走 schannel；新增对端类型（自动识别 /
+    原始字节 / ttyd / GoTTY），支持 ttyd（`tty`）与 GoTTY（`webtty`）子协议的帧编解码，
+    自动识别按服务端回选的子协议切换、不支持子协议时回落原始字节，空路径默认 `/ws`
+    （网关）或 `/`（原始字节）、自动识别失败时回退 `/`。
   落地：`src/protocols/{tcp,ws,serial}.rs`（各自返回公共 `SessionHandle`，文档注释里
   预留的"串口 / WebSocket"位置补齐）；建连层把 Telnet 的落标签流程抽成
   `install_stream_session`，四种无认证协议共用；`Resume::Tcp / Ws / Serial` 快照重连。
   tcp / ws 的字节泵有真实回显服务集成测试（建连 / 上行 / 断开 / 服务端关闭 / 超时
-  五条路径），串口无硬件只能手测——手测步骤见 `docs/testing-protocols.md`。
+  五条路径），另有 ttyd / 自动回退真实 WS 服务的帧协议测试；串口含真实端口打开关闭
+  冒烟测试（环境变量 `RUTERM_TEST_SERIAL_PORT` 指定），手测步骤见
+  `docs/testing-protocols.md`。
   持久化沿用「不加列、用 settings 键」：串口 / WS 参数存 `HostConfig.extras`
   （降级模式随 sessions.json 落盘）+ 加密库 `settings.host_extras` 键
   （`HostExtrasPrefs`，同 protocols / jumps 先例，降级模式 id=0 不回填）。
-  非目标：串口设备扫描下拉、RFC 2217 协商、Mosh（见对照表）。
+  非目标：RFC 2217 协商、Mosh（见对照表）。
 - [x] **中英文界面** — `M` — 已完成
   加 `tr!` 宏 + 库内 `language` 设置，先覆盖菜单 / 标题栏 / 设置 / 状态栏 / 文件与转发页，
   终端内与提示文案后续增量替换。
