@@ -24,8 +24,13 @@ struct DocEntry {
 }
 
 /// 所有内置文档，顺序即左侧 tab 顺序、也是「帮助 → 文档」子菜单顺序。
-/// 两篇排障指南放最前：失败卡片的「查看排障文档」按钮按协议定位到对应一篇。
+/// 《远程协议与服务端配置》放首位作为入门；两篇排障指南紧随其后，失败卡片的
+/// 「查看排障文档」按钮按协议定位到对应一篇（见 `troubleshooting_index`）。
 const DOCS: &[DocEntry] = &[
+    DocEntry {
+        title: "远程协议与服务端配置",
+        source: include_str!("../../docs/remote-protocols.md"),
+    },
     DocEntry {
         title: "RDP 连不上怎么办",
         source: include_str!("../../docs/rdp-troubleshooting.md"),
@@ -108,11 +113,12 @@ impl Render for DocsWindow {
         let doc = &DOCS[active];
         let pal = Palette::from_theme(cx);
 
-        // tab 配色跟随明暗主题：选中用强调色，未选中用卡片底色，避免 rutarget 里写死
-        // 浅灰导致的亮色主题下看不清 / 暗色主题下刺眼。
+        // tab 配色跟随明暗主题：选中用强调色背景 + 配套前景色，未选中用卡片底色。
+        // 前景色必须用 primary_foreground（与 host_form 的选中态一致）：accent 在亮色
+        // 主题下是深色，若拿普通 foreground 当文字色会变成黑底黑字。
         let tab_on = pal.accent;
         let tab_off = pal.card_bg;
-        let tab_text_on = pal.text;
+        let tab_text_on = cx.theme().primary_foreground;
         let tab_text_off = pal.muted;
 
         // 左侧竖排 tab：每项是一整行按钮，选中项高亮。
@@ -247,11 +253,19 @@ pub(super) fn doc_titles() -> impl Iterator<Item = &'static str> {
     DOCS.iter().map(|entry| entry.title)
 }
 
-/// 按连接协议选排障文档：RDP 定位到第 0 篇，VNC 定位到第 1 篇。
+/// 按标题查文档索引，找不到时回退到首篇（入门文档）。
+/// 用标题而非写死下标，插入 / 重排文档时不会让菜单或失败卡片定位错位。
+fn doc_index(title: &str) -> usize {
+    DOCS.iter()
+        .position(|entry| entry.title == title)
+        .unwrap_or(0)
+}
+
+/// 按连接协议选排障文档。
 pub(super) fn troubleshooting_index(protocol: crate::desktop::Protocol) -> usize {
     match protocol {
-        crate::desktop::Protocol::Rdp => 0,
-        crate::desktop::Protocol::Vnc => 1,
+        crate::desktop::Protocol::Rdp => doc_index("RDP 连不上怎么办"),
+        crate::desktop::Protocol::Vnc => doc_index("VNC 连不上怎么办"),
     }
 }
 
@@ -261,11 +275,22 @@ mod tests {
 
     #[test]
     fn troubleshooting_index_matches_protocol() {
-        assert_eq!(troubleshooting_index(crate::desktop::Protocol::Rdp), 0);
-        assert_eq!(troubleshooting_index(crate::desktop::Protocol::Vnc), 1);
-        // 两篇排障文档都必须在列表范围内。
-        for i in [0, 1] {
-            assert!(i < DOCS.len());
-        }
+        let rdp = troubleshooting_index(crate::desktop::Protocol::Rdp);
+        let vnc = troubleshooting_index(crate::desktop::Protocol::Vnc);
+        // 定位到的必须正是对应标题，且在列表范围内。
+        assert_eq!(DOCS[rdp].title, "RDP 连不上怎么办");
+        assert_eq!(DOCS[vnc].title, "VNC 连不上怎么办");
+    }
+
+    #[test]
+    fn intro_doc_is_first() {
+        assert_eq!(DOCS.first().unwrap().title, "远程协议与服务端配置");
+    }
+
+    #[test]
+    fn all_doc_titles_are_unique() {
+        let mut titles: Vec<_> = DOCS.iter().map(|entry| entry.title).collect();
+        titles.sort_unstable();
+        assert!(titles.windows(2).all(|w| w[0] != w[1]));
     }
 }
