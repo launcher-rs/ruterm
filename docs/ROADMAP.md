@@ -1,12 +1,14 @@
 # RuTerm 路线图
 
-> 功能只收**远程连接相关**且我们目前没有的，按「价值 / 成本」排序；
-> 界面与交互上的可借鉴点单列一节（见「界面与交互」）。
-> 已具备的能力不重复列，明确不做的见「非目标」。
+> 定位：**远程连接工具，终端为核心**。功能只收**远程连接相关**且我们目前没有的，按「价值 / 成本」排序；
+> 界面与交互上的可借鉴点单列一节（见「界面与交互」）；已具备的能力不重复列，明确不做的见「非目标」。
 >
-> 定位：**远程连接工具，终端为核心**。SSH / Telnet 是远程连接，VNC / RDP / SPICE 也是，
-> 所以远程桌面保留在 P2（不承诺排期）；而 AI 助手、内置浏览器、URL 用浏览器打开属于终端之外
-> 的另一类产品能力，不做。
+> **判据**（下文「MobaXterm 功能对照」与「Ubuntu 图形桌面远程方案」两节沿用，不再重述）：
+> 一条连接方式必须能抽象成 RuTerm 的一条主机记录（`host:port` + 认证材料）并复用现有标签 / 凭据库骨架；
+> 自带服务端寻址、中继或闭源协议的产品不满足——那属于「换个工具」而非「加个连接」。
+> SSH / Telnet 是远程连接，VNC / RDP / SPICE 也是，所以远程桌面保留在 P2（不承诺排期）；
+> 而 AI 助手、内置浏览器、URL 用浏览器打开属于终端之外的另一类产品能力，不做（见「非目标」）。
+> 早期参考原型 `temp/RustTerm-Egui` 已从本仓删除，下文「落地 / 借鉴」均指现行实现，不再逐条说明。
 
 ## 界面与交互（可借鉴清单）
 
@@ -73,7 +75,6 @@
 - [x] **Telnet 会话** — `M`
   新增轻量 TCP 后端（最小 IAC 协商：拒绝 0xFF 0xFA 子协商、回 WONT/DONT），
   终端渲染复用 rgpui-term；主机表单增加协议下拉（SSH / Telnet），端口默认 23。
-  参考实现已删除（原型 temp/RustTerm-Egui 不在本仓库）。
   落地：`src/telnet.rs`（IAC 过滤器 + 协商应答 + NAWS 尺寸上报 + 上行 0xFF 双写，含 9 项单测），
   协议选择存加密库 `settings` 的 `protocols` 键（不动 hosts 列，沿用 proxy_jump 的既有先例），
   断线横幅 / 回车重连 / 自动重连与 SSH 同形（`Resume::Telnet`）；Telnet 主机不参与跳板机与
@@ -133,12 +134,10 @@
   触发用 `App::intercept_keystrokes`（动作分发之前），只在终端聚焦且无浮层时命中，命中后
   `stop_propagation` 并逐步骤 `Terminal::input`（Programmatic，不回流镜像中间件），步间按每步延迟等待。
   数据存加密库 `settings.macros`，库不可用时降级 `settings.json`。
-  参考实现已删除（原型 temp/RustTerm-Egui 不在本仓库）。
 - [x] **本地文件页** — `S/M` — 已完成
   边栏第四页（或文件页的「本机」分栏），浏览本机目录；与远端 SFTP 面板组成「本机 ↔ 远端」双栏上传/下载。
   平台件（点击路径栏编辑、双击进入/打开、拖入上传、列宽拖拽）文件面板已有，直接复用表格实现，
   另外补「显示隐藏文件」开关与窄栏隐藏时间/权限列。
-  参考实现已删除（原型 temp/RustTerm-Egui 不在本仓库）。
   落地：`src/app/local_files.rs`，表格复用 `PaneTarget::Local` 走同一条 `render_files_section` 路径
   （路径栏 / 列头排序 / 列宽拖拽 / 行右键 / 底部摘要共用，窄栏自动收起时间与权限列）。
   列目录在 `background_spawn` 里跑（`read_dir` 是阻塞调用），隐藏判定 Windows 看文件属性位、
@@ -294,22 +293,23 @@
 - [x] **远程桌面：RDP** — `XL` — 已完成（协议 + 界面，实机待复核）
   与 VNC 共用同一套标签骨架、帧槽位与工具条；协议层在 `src/desktop/rdp.rs`，按键编码在
   `src/desktop/scancode.rs`。
-  - **依赖对齐**（2026-11）：ironrdp 0.17 / ironrdp-client 0.1 要 picky `=7.0.0-rc.25` 与 sspi `^0.21`，
-    上游把这些 RustCrypto 依赖（curve25519-dalek、ed25519-dalek、ecdsa、p256/384/521、primeorder）
-    锁在预发布版，与 russh 0.64 已解析的正式版落在同一 semver 区间而无法共存。按「预发布版本就行」
-    采用 vendor 路线：`vendor/picky`（rc.25）与 `vendor/sspi`（0.21.3）只把这些 pin 跟到已发布版本、
-    裁掉用不到的 jose / pkcs12 默认特性，其余源码原样；`[patch.crates-io]` 注释写明原因，
-    sspi 另加直接依赖 `=0.21.3` 让 patch 生效。`cargo fetch` 与 `cargo check --all-targets` 通过。
+  - **依赖对齐**（2026-12 更新）：ironrdp 全家升到 **0.18**，`ironrdp-client` / `ironrdp-connector`
+    直接用 crates.io 上游版。早先为 picky `=7.0.0-rc.25` / sspi `^0.21` 预发布 pin 做的
+    `vendor/picky`、`vendor/sspi` 补丁已随上游改用已发布依赖（rc.31 / 0.24）而**废弃**——
+    目录仍在但 `Cargo.toml` 已无引用，不要当成还需维护的补丁。两档安全协商
+    （`Negotiated`→`TlsOnly`）也是上游原生能力，无需本地改 IronRDP 源码。
   - **协议**：独立线程 + current-thread tokio 运行时（`RdpClient::run` 的 future 不是 `Send`），
     与界面用 tokio 通道 + 单帧槽位对接；TLS + CredSSP（NLA），32 位色，请求 1280×800；
     键盘按 US 布局扫描码（含 `0xE0xx` 扩展键）发送，查不到的中文 / 改键字符 / Shift 符号走 Unicode 通道；
     指针按钮与滚轮走 IronRDP `Database` 的状态机；画面 `0x00RRGGBB` 转 BGRA 后走同一条贴图路径。
   - **剪贴板 / 分辨率**：开 `client-clipboard` 特性，`ironrdp-cliprdr-native::WinClipboard` 直接挂系统剪贴板，
     文本与文件都双向自动同步（应用侧不再自己编剪贴板消息）。文件走 CLIPRDR 文件流：本地复制文件即可在远端
-    粘贴，远端复制的文件也能贴回资源管理器。上游原生后端 0.9 才有文件支持，而 ironrdp 0.17 钉在 cliprdr 0.7，
-    因此用 `vendor/cliprdr-native` 把 0.9 的 Windows 后端移植到 0.7；剪贴板监听窗口、子类与 OLE
-    都在该仓库自己的线程上（阻塞式 `GetMessageW` 泵），`WM_RENDERFORMAT` 同步等远端数据时只阻塞
-    这一个线程，RDP 会话线程照常收发帧与输入。`RdpInputEvent::Resize` 支持「匹配窗口」按当前窗口重建桌面。
+    粘贴，远端复制的文件也能贴回资源管理器。IronRDP 0.18 原生后端已自带 Windows 文件剪贴板，
+    但**会话授权**（多标签只让当前会话碰系统剪贴板）与**拖放上传进度**是 RuTerm 专有功能，
+    故仍用 `vendor/cliprdr-native` 本地副本（基于上游 0.9，仅保留 Windows 后端，其余平台走 stub）；
+    剪贴板监听窗口、子类与 OLE 都在该仓库自己的线程上（阻塞式 `GetMessageW` 泵），
+    `WM_RENDERFORMAT` 同步等远端数据时只阻塞这一个线程，RDP 会话线程照常收发帧与输入。
+    `RdpInputEvent::Resize` 支持「匹配窗口」按当前窗口重建桌面。
     帧在协议层按 16ms 合并后整帧发布（空闲时立即发、结束前补发最后一帧；界面还没取走上一帧时
     隔 16ms 重试，保证画面停下后最新一帧一定送达），避免连续小更新逐条重绘；
     `0x00RRGGBB → BGRA` 的转换放在锁外整块做（小端下拷贝与补 alpha 合成一趟，x86_64 用 SSE2
@@ -382,7 +382,6 @@
 - [ ] **远程桌面：SPICE** — `XL` — **依赖受阻，暂缓**
   原型依赖的 capsaicin 未发布到 crates.io（仓库里也没有 vendor 副本，无法构建）；
   crates.io 上的 `spice-client` 0.2 是 **GPL-3.0**，本项目 Apache-2.0，许可不兼容，不能引入。
-  参考实现已删除（原型 temp/RustTerm-Egui 不在本仓库）。
 - [x] **网络诊断标签（Ping / Traceroute）** — `S` — 已完成
   主机行右键「Ping」/「路由追踪」，在本地 PTY 里跑 `cmd /k ping -t <host>` / `tracert <host>`，
   输出即终端内容；`/k` 让命令跑完停在提示符，不会被「本地 shell 退出即收标签」规则关掉。
@@ -394,7 +393,7 @@
 ## MobaXterm 功能对照（issue #3 延伸调研）
 
 > 逐项对照 MobaXterm 官方特性页（mobaxterm.mobatek.net/features.html）与本仓现状；
-> 已具备的不展开，缺的给出「跟进 / 观望 / 不做」结论。日期：2026-11。
+> 判据见文首，已具备的不展开，缺的给出「跟进 / 观望 / 不做」结论。日期：2026-11。
 
 | MobaXterm 特性 | 我们现状 | 结论 |
 |---|---|---|
@@ -420,8 +419,7 @@
 ## Ubuntu 图形桌面远程方案评估（2026-12）
 
 > 用户提出「Ubuntu 图形桌面远程」的几种主流方案，问能否作为新连接方式加入。逐项对照本仓现状，
-> 结论按「价值 / 可行性」给。判据：连接方式必须能抽象成 RuTerm 的一条主机记录（`host:port` +
-> 认证材料）并复用现有标签 / 凭据库骨架；自带服务端寻址、中继或闭源协议的产品不满足。
+> 判据见文首，结论按「价值 / 可行性」给。
 
 | 方案 | 局域网 | 公网 | 性能 | RuTerm 现状 | 结论 |
 |---|---|---|---|---|---|
