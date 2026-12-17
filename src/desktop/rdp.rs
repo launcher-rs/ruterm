@@ -394,13 +394,17 @@ fn run_session(
                             }
                             upload_tick = None;
                         }
+                        Command::Refresh | Command::RequestFull => {
+                            // 界面主动要帧：必须走统一发布路径——写槽位后立刻发
+                            // FrameReady。只写槽位不发事件会让槽位永久占着，之后
+                            // 所有产帧都因 slot busy 被跳过，画面从此冻结。
+                            flush_frame(event_tx, latest, &frame, &mut last_publish);
+                        }
                         command => {
                             if handle_command(
                                 command,
                                 &mut database,
                                 &input,
-                                latest,
-                                frame.as_ref(),
                                 &mut held,
                             ) {
                                 close_at = Some(Instant::now() + CLOSE_TIMEOUT);
@@ -791,8 +795,6 @@ fn handle_command(
     command: Command,
     database: &mut Database,
     input: &RdpInputSender,
-    latest: &Mutex<Option<Snapshot>>,
-    frame: Option<&Frame>,
     held: &mut HeldInput,
 ) -> bool {
     match command {
@@ -832,13 +834,9 @@ fn handle_command(
         // 文件拖放在会话循环里先进剪贴板、再按 Ctrl+V，不走这里。
         Command::PasteFiles(_) => false,
         Command::CancelUpload => false,
-        // RDP 只在画面变化时推帧；界面要整帧时把最后一帧再放回槽位。
-        Command::Refresh | Command::RequestFull => {
-            if let Some(frame) = frame {
-                publish_frame(latest, frame);
-            }
-            false
-        }
+        // RDP 只在画面变化时推帧；界面要帧由会话循环统一走 flush_frame（补发
+        // FrameReady），这里不能再直接 publish_frame，否则槽位会被占住却无人消费。
+        Command::Refresh | Command::RequestFull => false,
     }
 }
 
@@ -1029,6 +1027,92 @@ fn set_clipboard_files(_paths: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 双会话回帧回归探测：同时开两个 RDP 会话并定时 Refresh，各自应持续回帧。
+    ///
+    /// 曾因 `Command::RequestFull` 直接写帧槽位却不发 `FrameReady`，导致切回标签
+    /// 后槽位永久占满、两台会话画面一起冻结。此测试在协议层复现该链路。
+    /// 需要 Docker 容器 rdp-test 运行在 127.0.0.1:3390（ubuntu / rdp123456）。
+    /// 运行：`cargo test --bin ruterm probe_two_sessions_stream_frames -- --ignored --nocapture`
+    #[test]
+    #[ignore = "需要 Docker rdp-test 容器"]
+    fn probe_two_sessions_stream_frames() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            fn cfg() -> Config {
+                Config {
+                    protocol: crate::desktop::Protocol::Rdp,
+                    host: "127.0.0.1".into(),
+                    port: 3390,
+                    password: Some("rdp123456".into()),
+                    shared: false,
+                    username: Some("ubuntu".into()),
+                    domain: None,
+                    size: (1024, 768),
+                }
+            }
+
+            async fn consume(label: &'static str, mut s: crate::desktop::Session, refresh: bool) {
+                let mut frames = 0u64;
+                let mut connected = false;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+                loop {
+                    let remaining =
+                        deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tick.tick(), if refresh => {
+                            let _ = s.command.send(crate::desktop::Command::Refresh);
+                        }
+                        ev = tokio::time::timeout(remaining, s.events.recv()) => {
+                            match ev {
+                                Ok(Some(crate::desktop::Event::Connected { .. })) => connected = true,
+                                Ok(Some(crate::desktop::Event::FrameReady)) => {
+                                    if let Ok(mut slot) = s.latest.lock() {
+                                        if slot.take().is_some() {
+                                            frames += 1;
+                                        }
+                                    }
+                                }
+                                Ok(Some(crate::desktop::Event::Fps { fps })) => {
+                                    eprintln!("[{label}] fps={fps:.1} frames={frames}");
+                                }
+                                Ok(Some(crate::desktop::Event::Closed { reason })) => {
+                                    eprintln!("[{label}] CLOSED: {reason}");
+                                    break;
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
+                                    eprintln!("[{label}] events channel closed");
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                eprintln!("[{label}] DONE connected={connected} frames={frames}");
+            }
+
+            // 先单会话基线：确认定时 Refresh 能持续回帧（排除空桌面本身不刷新）。
+            let alone = crate::desktop::connect(cfg()).await.expect("conn alone");
+            eprintln!("[probe] alone handle ready");
+            consume("alone", alone, true).await;
+
+            // 再双会话：两个都定时 Refresh，看是否互相卡死。
+            let s1 = crate::desktop::connect(cfg()).await.expect("conn 1");
+            eprintln!("[probe] s1 handle ready");
+            let s2 = crate::desktop::connect(cfg()).await.expect("conn 2");
+            eprintln!("[probe] s2 handle ready");
+            tokio::join!(consume("s1", s1, true), consume("s2", s2, true));
+        });
+    }
 
     #[test]
     fn publish_frame_writes_opaque_bgra() {
