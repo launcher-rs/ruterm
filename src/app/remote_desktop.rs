@@ -21,7 +21,7 @@ use rgpui::{
     Window, canvas, div, h_flex, point, px, v_flex,
 };
 
-use crate::desktop::{Command, Event, KeyInput, Protocol, Session, Snapshot};
+use crate::desktop::{Command, ConnectStage, Event, KeyInput, Protocol, Session, Snapshot};
 use crate::sessions::{AuthMethod, HostConfig, ProtocolKind};
 use crate::tr;
 use crate::vault::Vault;
@@ -87,6 +87,8 @@ pub(super) struct DesktopTab {
     /// 共享桌面（VNC shared 标志）。
     pub(super) shared: bool,
     pub(super) phase: DesktopPhase,
+    /// 连接中阶段的进度（连接成功后不再使用），连接中界面据此显示提示。
+    pub(super) connect_stage: ConnectStage,
     /// 标签内连接表单的输入框。
     pub(super) form_host: Entity<InputState>,
     pub(super) form_port: Entity<InputState>,
@@ -339,6 +341,7 @@ impl RuTermApp {
             request_size: (1280, 800),
             shared: true,
             phase: DesktopPhase::Form,
+            connect_stage: ConnectStage::Negotiating,
             form_host,
             form_port,
             form_password,
@@ -1070,6 +1073,7 @@ impl RuTermApp {
         ));
         desktop.password = password.clone();
         desktop.phase = DesktopPhase::Connecting;
+        desktop.connect_stage = ConnectStage::Negotiating;
         desktop.command = None;
         desktop.latest = None;
         desktop.fps = 0.0;
@@ -1194,6 +1198,11 @@ impl RuTermApp {
                             this.apply_desktop_connected(id, token, width, height, name, cx);
                         })
                         .is_ok(),
+                    Event::Stage(stage) => this
+                        .update(cx, |this, cx| {
+                            this.apply_desktop_stage(id, token, stage, cx);
+                        })
+                        .is_ok(),
                     Event::Fps { fps } => this
                         .update(cx, |this, cx| this.apply_desktop_fps(id, token, fps, cx))
                         .is_ok(),
@@ -1261,6 +1270,44 @@ impl RuTermApp {
             }
         }
         desktop.size = size;
+        cx.notify();
+    }
+
+    /// 连接阶段推进：连接中界面据此显示当前在做什么，等待远端启动桌面时不显得卡死。
+    fn apply_desktop_stage(
+        &mut self,
+        id: usize,
+        token: u64,
+        stage: ConnectStage,
+        cx: &mut Context<Self>,
+    ) {
+        let addr = {
+            let Some(desktop) = self
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| tab.desktop.as_mut())
+            else {
+                return;
+            };
+            if desktop.token != token
+                || desktop.phase != DesktopPhase::Connecting
+                || desktop.connect_stage == stage
+            {
+                return;
+            }
+            desktop.connect_stage = stage;
+            host_port(&desktop.host, desktop.port)
+        };
+        if self.active_tab == Some(id) {
+            self.status = match stage {
+                ConnectStage::Negotiating => tr!(cx, "正在连接远程桌面 {addr}…", addr = addr),
+                ConnectStage::Authenticated => tr!(cx, "已建立加密连接，正在登录远程桌面…"),
+                ConnectStage::WaitingForDesktop => {
+                    tr!(cx, "会话已启动，正在等待远程桌面画面（xrdp 启动桌面可能需要几秒）…")
+                }
+            };
+        }
         cx.notify();
     }
 
@@ -2094,12 +2141,26 @@ impl RuTermApp {
             DesktopPhase::Connecting => {
                 let pal = self.palette(cx);
                 let id = tab.id;
+                let stage_hint = match desktop.connect_stage {
+                    ConnectStage::Negotiating => tr!(cx, "正在建立安全连接…"),
+                    ConnectStage::Authenticated => tr!(cx, "已建立加密连接，正在登录远程桌面…"),
+                    ConnectStage::WaitingForDesktop => tr!(
+                        cx,
+                        "会话已启动，正在等待远程桌面画面（xrdp 启动桌面可能需要几秒）…"
+                    ),
+                };
                 v_flex()
                     .size_full()
                     .items_center()
                     .justify_center()
                     .gap_2()
                     .child(div().text_sm().child(tr!(cx, "正在连接远程桌面…")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(stage_hint),
+                    )
                     .child(
                         div()
                             .text_xs()

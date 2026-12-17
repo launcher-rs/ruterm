@@ -82,6 +82,17 @@ sudo ss -tlnp | grep 3389
 
 这通常是**桌面会话没起来**，不是 RDP 连接问题。你看到的青色 / 黑色背景是 xrdp 的会话画面，登录框是 xrdp 自己的第二层认证。
 
+**连接要等好几秒才出画面？** 先看界面提示：`正在建立安全连接…` → `已建立加密连接，正在登录…` → `会话已启动，正在等待远程桌面画面…`。握手本身很快（通常不到 1 秒），耗时大头通常在远端 xrdp 启动 Xorg / 窗口管理器并画出首帧——Arch 等滚动发行版在虚拟机里尤其明显，几秒到十几秒都属正常。超过十几秒仍无画面，再看服务端日志：
+
+```bash
+systemctl status xrdp
+journalctl -u xrdp -u xrdp-sesman -n 50 --no-pager
+ls -lt ~/.xorgxrdp.*.log 2>/dev/null | head
+```
+
+- `xrdp-sesman` 里会话反复 `starting` / `exiting`：窗口管理器没装或启动脚本失败（检查 `~/.xsession`、`/etc/xrdp/startwm.sh`）。
+- 连握手前都要等两三秒：多半是 xrdp 在做反向 DNS 解析，内网 VM 可在 `/etc/hosts` 给客户端 IP 加一条主机名记录。
+
 1. **登录框里要手动再输一次 Linux 系统账号**。RuTerm 主机配置里的密码用于连接层，默认安装的 xrdp（非 NLA）不会把它带进图形登录框——mstsc 也是一样。
 2. 登录框里 Session 选 **Xorg**（或 Xvnc），不要选 `vnc-any` 之类不存在的会话。
 3. 如果输入正确密码后仍然卡住，看会话日志：

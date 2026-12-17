@@ -16,7 +16,7 @@ use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_cliprdr_native::upload::{UploadProgress, begin_upload, cancel_upload};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::{Command, Config, Event, KeyInput, Session, Snapshot};
+use super::{Command, Config, ConnectStage, Event, KeyInput, Session, Snapshot};
 
 /// 发出 Close 后等服务器优雅收尾的上限；超过就直接丢连接。
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -690,6 +690,20 @@ fn handle_output(
             *frame = Some((buffer, width, height));
             Output::Dirty
         }
+        RdpOutputEvent::Authentication { .. } => {
+            // 安全协商与认证已通过；此时还没首帧，界面可先显示「正在登录」。
+            if !*announced {
+                let _ = event_tx.send(Event::Stage(ConnectStage::Authenticated));
+            }
+            Output::Alive
+        }
+        RdpOutputEvent::Connected => {
+            // 协商与激活完成，但 xrdp 可能还要启动 Xorg / 桌面环境才画首帧。
+            if !*announced {
+                let _ = event_tx.send(Event::Stage(ConnectStage::WaitingForDesktop));
+            }
+            Output::Alive
+        }
         RdpOutputEvent::ConnectionFailure(error) => {
             // IronRDP 的 Error Display 只打印 `[context] kind`，真正的底层原因
             // （如 Connection refused / 主机不可达）挂在 source 链上，必须用
@@ -1028,6 +1042,17 @@ fn set_clipboard_files(_paths: &[PathBuf]) -> bool {
 mod tests {
     use super::*;
 
+    /// 控制台诊断摘要：Image / PointerBitmap 的原始 Debug 输出有几 MB，不能直接打印。
+    fn event_summary(event: &RdpOutputEvent) -> String {
+        match event {
+            RdpOutputEvent::Image { width, height, .. } => {
+                format!("Image {}x{}", width.get(), height.get())
+            }
+            RdpOutputEvent::PointerBitmap(_) => "PointerBitmap".to_owned(),
+            other => format!("{other:?}").chars().take(160).collect(),
+        }
+    }
+
     /// 双会话回帧回归探测：同时开两个 RDP 会话并定时 Refresh，各自应持续回帧。
     ///
     /// 曾因 `Command::RequestFull` 直接写帧槽位却不发 `FrameReady`，导致切回标签
@@ -1074,10 +1099,10 @@ mod tests {
                             match ev {
                                 Ok(Some(crate::desktop::Event::Connected { .. })) => connected = true,
                                 Ok(Some(crate::desktop::Event::FrameReady)) => {
-                                    if let Ok(mut slot) = s.latest.lock() {
-                                        if slot.take().is_some() {
-                                            frames += 1;
-                                        }
+                                    if let Ok(mut slot) = s.latest.lock()
+                                        && slot.take().is_some()
+                                    {
+                                        frames += 1;
                                     }
                                 }
                                 Ok(Some(crate::desktop::Event::Fps { fps })) => {
@@ -1279,31 +1304,40 @@ mod tests {
                 let client = RdpClient::new(client_config, output_tx);
                 let session = client.run();
                 tokio::pin!(session);
-                let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                let started = std::time::Instant::now();
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    let mut images = 0u32;
                     loop {
                         tokio::select! {
                             _ = &mut session => {
                                 while let Some(event) = output_rx.recv().await {
-                                    eprintln!("[drain] {event:?}");
+                                    eprintln!("[+{}ms][drain] {}", started.elapsed().as_millis(), event_summary(&event));
                                 }
                                 break;
                             }
                             event = output_rx.recv() => {
                                 match event {
                                     Some(RdpOutputEvent::ConnectionFailure(err)) => {
-                                        eprintln!("[FAIL] report: {}", err.report());
+                                        eprintln!("[+{}ms][FAIL] report: {}", started.elapsed().as_millis(), err.report());
                                         break;
                                     }
                                     Some(RdpOutputEvent::Terminated(result)) => {
-                                        eprintln!("[TERM] {result:?}");
+                                        eprintln!("[+{}ms][TERM] {result:?}", started.elapsed().as_millis());
                                         break;
                                     }
-                                    Some(other) => eprintln!("[event] {other:?}"),
+                                    Some(RdpOutputEvent::Image { width, height, .. }) => {
+                                        images += 1;
+                                        if images == 1 {
+                                            eprintln!("[+{}ms][Image] FIRST {}x{}", started.elapsed().as_millis(), width.get(), height.get());
+                                        }
+                                    }
+                                    Some(other) => eprintln!("[+{}ms][event] {}", started.elapsed().as_millis(), event_summary(&other)),
                                     None => break,
                                 }
                             }
                         }
                     }
+                    eprintln!("[+{}ms] images={images}", started.elapsed().as_millis());
                 })
                 .await;
                 if outcome.is_err() {

@@ -24,6 +24,21 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// 统计窗口：每秒汇报一次实际帧率。
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 
+/// 连接过程的粗粒度阶段：只用于连接中界面的进度提示。
+///
+/// 握手本身很快（本机 xrdp 约 0.2s），但远端 xrdp 启动 Xorg / 窗口管理器并画出
+/// 首帧可能要几秒到十几秒；把阶段显式报给界面，等待期间才不像卡死。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectStage {
+    /// TCP / 安全协商 / 身份认证进行中。
+    #[default]
+    Negotiating,
+    /// 加密通道与身份认证已完成，等待会话激活。
+    Authenticated,
+    /// 会话已激活，等待远端桌面绘制首帧（xrdp 会话启动耗时主要在这里）。
+    WaitingForDesktop,
+}
+
 /// 远程桌面协议。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
@@ -139,6 +154,8 @@ pub enum Command {
 /// 会话发回界面的事件。
 #[derive(Debug)]
 pub enum Event {
+    /// 连接阶段推进（仅连接中有意义）。
+    Stage(ConnectStage),
     /// 握手完成：桌面尺寸与服务器名确定。
     Connected {
         width: u16,
