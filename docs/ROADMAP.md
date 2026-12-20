@@ -271,12 +271,14 @@
   回滚 20 → 84 → 107 行、选区 39 → 103 → 126 行，滚到历史顶部即停；反向拖到底缘 →
   回滚 107 → 23 → 8 行；在标签栏 / 状态栏上（终端界外）松开鼠标即结束拖选，
   松开后再等 3s 画面不再自滚、选区保留（截图核对）。
-  **发布依赖**：修复在 rgpui 仓库的 `feat/1.9.0` 分支上（`rgpui-markdown` 也在同一源，
-  供内置文档查看器用）。`ruterm/Cargo.toml` 用 git 源把 rgpui / rgpui-platform /
-  rgpui-term / rgpui-markdown 一起指到 `branch = "feat/1.9.0"`
-  （`Cargo.lock` 锁在 `380be96`，上游有新提交时 `cargo update -p rgpui-term` 跟进）——
+  **发布依赖**：修复已随 rgpui 1.9.0 正式版发布到 crates.io（`rgpui-markdown` 也在
+  同一批，供内置文档查看器用）。`ruterm/Cargo.toml` 把 rgpui / rgpui-platform /
+  rgpui-term / rgpui-markdown 一起钉到 `version = "1.9.0"`，`rgpui-extra` 用 `0.2.0`——
   不能只换其中一个：rgpui 家族在 workspace 内是 path 依赖，只换一个会出现两份 rgpui
-  类型、`Global` / `EventEmitter` 全部对不上。上游发正式版后这几行整体换回版本号。
+  类型、`Global` / `EventEmitter` 全部对不上。原先的 git 源（`branch = "feat/1.9.0"`、
+  锁在 `380be96`）与「把 rgpui-extra 的 rgpui 钉到 git 源」的 patch 已随正式版发布移除。
+  代码块框选复制的修复正式版 1.9.0 仍未合入，继续走 `vendor/rgpui-markdown` 补丁，
+  挂载点由 git 源改为 `[patch.crates-io]`。
 
 
 ## P2 · 远期（大工程）

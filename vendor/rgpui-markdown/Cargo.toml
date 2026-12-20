@@ -14,5 +14,5 @@ mermaid = []
 syntax-highlight = []
 
 [dependencies]
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+rgpui = "1.9.0"
 pulldown-cmark = "0.13.6"

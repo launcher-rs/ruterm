@@ -8,17 +8,17 @@ readme = "README.md"
 description = "Rust 远程连接工具，集成 SSH、本地终端、SFTP 与远程桌面"
 
 [dependencies]
-# rgpui 家族统一走 github 源 feat/1.9.0：三者在 rgpui workspace 内是 path 依赖，
-# 必须一起切换，否则会解析出两份 rgpui 类型，Global / EventEmitter 全部对不上。
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0", features = ["tokio", "bundled-themes"] }
-rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-rgpui-term = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-# 内置文档查看器：Markdown 渲染 + 拖选复制，与 rgpui 同一 feat/1.9.0 源（参考 launcher-rs/rutarget）。
+# rgpui 家族统一走 crates.io 正式版 1.9.0：几个 crate 在 rgpui workspace 内互为 path 依赖，
+# 必须同版本一起解析，否则会解析出两份 rgpui 类型，Global / EventEmitter 全部对不上。
+rgpui = { version = "1.9.0", features = ["tokio", "bundled-themes"] }
+rgpui-platform = "1.9.0"
+rgpui-term = "1.9.0"
+# 内置文档查看器：Markdown 渲染 + 拖选复制，与 rgpui 同为 crates.io 1.9.0（参考 launcher-rs/rutarget）。
 # 代码块选区修复走 vendor/rgpui-markdown（见下方 [patch] 与 vendor/README.md）。
-rgpui-markdown = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+rgpui-markdown = "1.9.0"
 # 检查更新组件：版本比较 / 镜像回退 / 分块下载 / 解压落地都在扩展库里，
 # 项目侧只做菜单、对话框、偏好与状态栏编排（用法参考 launcher-rs/rumark）。
-rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
+rgpui-extra = { version = "0.2.0", features = ["ui"] }
 russh = { version = "0.66", default-features = false, features = ["flate2", "ring", "rsa"] }
 russh-sftp = "4"
 zmodem2 = "0.7.3"
@@ -65,16 +65,12 @@ tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
 # 本就是 tokio-tungstenite 的传递依赖，只是升为直接依赖。
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 
-[patch."https://github.com/launcher-rs/rgpui.git"]
+[patch.crates-io]
 # 上游 rgpui-markdown 把整个代码块当作一个选区叶子，且块内按下拖动始终停留在
 # 空选区（只在从块外拖入时才整块选中），文档里的代码因此无法框选复制。
 # 本地副本改为与段落相同的可拖选文本渲染，保留右上角整块复制按钮；其余代码不动。
+# 正式版 1.9.0 仍未修这个问题，补丁继续保留；挂载点从 git 源改为 crates.io 源。
 rgpui-markdown = { path = "vendor/rgpui-markdown" }
-
-[patch.crates-io]
-# rgpui-extra 仍从 crates.io 依赖 rgpui ^1.8.3，把它也指到同一 git 源，
-# 否则会同时解析出 rgpui 1.8.4 与 1.9.0 两份，类型互不兼容。
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 # IronRDP 0.18 原生后端已自带 Windows 文件剪贴板，但会话授权（多标签只让当前
 # 会话碰系统剪贴板）与拖放上传进度是 RuTerm 专有功能，仍走本地副本（基于上游
 # 0.9，仅保留 Windows 后端，其余平台走 stub）。本地副本还把 CLIPRDR→剪贴板线程的
