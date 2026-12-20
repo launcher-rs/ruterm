@@ -481,12 +481,14 @@ impl RuTermApp {
             };
             // 写盘交给阻塞线程池：网络盘 / 杀软实时扫描会让同步 write 卡住
             // 整个 UI 线程（项目规范：阻塞 IO 必须显式交 tokio）。
-            let name_hint = path.path().file_name().map(|n| n.to_string_lossy().into_owned());
+            let name_hint = path
+                .path()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
             let outcome = runtime
                 .spawn_blocking(move || {
-                    std::fs::write(path.path(), &json).and_then(|()| {
-                        path.commit().map_err(std::io::Error::other)
-                    })
+                    std::fs::write(path.path(), &json)
+                        .and_then(|()| path.commit().map_err(std::io::Error::other))
                 })
                 .await
                 .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));

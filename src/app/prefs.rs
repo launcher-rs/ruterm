@@ -823,7 +823,8 @@ impl MachinePrefs {
     pub(super) fn migrate(&mut self, hosts: &mut [HostConfig]) -> usize {
         let mut changed = 0;
         for host in hosts.iter_mut() {
-            let valid = host.machine_id != 0 && self.machines.contains_key(&host.machine_id.to_string());
+            let valid =
+                host.machine_id != 0 && self.machines.contains_key(&host.machine_id.to_string());
             if valid {
                 continue;
             }
@@ -867,10 +868,7 @@ impl MachinePrefs {
         let Some(machine_id) = self.links.remove(&host_id.to_string()) else {
             return;
         };
-        let still_used = self
-            .links
-            .values()
-            .any(|id| *id == machine_id);
+        let still_used = self.links.values().any(|id| *id == machine_id);
         if !still_used {
             self.machines.remove(&machine_id.to_string());
         }
@@ -1388,9 +1386,10 @@ mod tests {
         AUTO_RECONNECT_MAX, CONNECT_TIMEOUT_DEFAULT, CONNECT_TIMEOUT_MAX, CONNECT_TIMEOUT_MIN,
         CUSTOM_ANSI_BASE, CUSTOM_BRIGHT_BASE, CUSTOM_DEFAULT_ANSI, CUSTOM_DEFAULT_BRIGHT,
         FONT_SIZE_MAX, FONT_SIZE_MIN, ForwardPrefs, HostExtrasPrefs, JumpPrefs, LINE_HEIGHT_MAX,
-        LINE_HEIGHT_MIN, LocalShellPrefs, MachinePrefs, ProtocolPrefs, SavedForward, SessionPrefs, SidebarPrefs,
-        SidebarSort, SortableHost, StatusBarPrefs, TERMINAL_THEME_DEFAULT, TerminalColors,
-        TerminalPrefs, UpdatePrefs, auto_reconnect_delay, hex_to_hsla, normalize_hex,
+        LINE_HEIGHT_MIN, LocalShellPrefs, MachinePrefs, ProtocolPrefs, SavedForward, SessionPrefs,
+        SidebarPrefs, SidebarSort, SortableHost, StatusBarPrefs, TERMINAL_THEME_DEFAULT,
+        TerminalColors, TerminalPrefs, UpdatePrefs, auto_reconnect_delay, hex_to_hsla,
+        normalize_hex,
     };
     use crate::remote::Metric;
     use crate::session::ForwardKind;

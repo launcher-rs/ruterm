@@ -1292,13 +1292,11 @@ impl RuTermApp {
                                 .text_xs()
                                 .text_color(pal.muted)
                                 .when(connections > 1, |this| {
-                                    this.child(
-                                        div().child(tr!(
-                                            cx,
-                                            "这台机器有 {count} 条连接（SSH / RDP 等），将一并删除。",
-                                            count = connections
-                                        )),
-                                    )
+                                    this.child(div().child(tr!(
+                                        cx,
+                                        "这台机器有 {count} 条连接（SSH / RDP 等），将一并删除。",
+                                        count = connections
+                                    )))
                                 })
                                 .child(tr!(cx, "若该主机已保存密码/口令，将一并从加密库中清除。")),
                         )
@@ -1808,14 +1806,14 @@ impl Render for RuTermApp {
                     .w_full()
                     .min_w_0()
                     .child(
-                    // 回填容器宽度给拖拽换算；绝对定位不参与布局。
-                    canvas(
-                        move |bounds, _, _| width_sink.set(bounds.size.width.as_f32()),
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                );
+                        // 回填容器宽度给拖拽换算；绝对定位不参与布局。
+                        canvas(
+                            move |bounds, _, _| width_sink.set(bounds.size.width.as_f32()),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    );
                 // 每个 flex 项都显式 min_w_0：否则 Taffy 会按 min-content 量它，
                 // 量出来的内容宽会被写进子树布局（见上）。
                 let main = div()

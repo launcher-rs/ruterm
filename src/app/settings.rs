@@ -407,7 +407,14 @@ impl RuTermApp {
                         this.set_ui_theme(key, window, cx);
                     }));
                 item = item
-                    .child(h_flex().flex_shrink_0().gap_1().child(dot(bg)).child(dot(accent)).child(dot(fg)))
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .child(dot(bg))
+                            .child(dot(accent))
+                            .child(dot(fg)),
+                    )
                     .child(
                         div()
                             .flex_1()

@@ -1,8 +1,8 @@
 //! //! 外观：明暗主题与语言切换、终端字号 / 行高 / 配色（含自定义 16 色）的即时生效与持久化。
 
 use rgpui::prelude::*;
-use rgpui::{AbsoluteLength, App, Context, Hsla, SharedString, Window, px};
 use rgpui::theme::{Theme, ThemeColor, ThemeMode, ThemeRegistry};
+use rgpui::{AbsoluteLength, App, Context, Hsla, SharedString, Window, px};
 use rgpui_term::{TextStyle, ThemeDefinition, ThemeManager};
 
 use crate::ToggleTheme;

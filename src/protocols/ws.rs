@@ -26,11 +26,11 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use rgpui::AppContext;
 use rgpui_term::PtyBoundMessage;
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::{Error as WsError, ProtocolError, SubProtocolError};
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::sessions::WsMode;
@@ -310,10 +310,9 @@ async fn connect_request(
 ) -> std::result::Result<(WsStream, Response), WsError> {
     let mut request = url.into_client_request()?;
     if let Some(protocol) = protocol {
-        request.headers_mut().insert(
-            "sec-websocket-protocol",
-            HeaderValue::from_static(protocol),
-        );
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", HeaderValue::from_static(protocol));
     }
     tokio_tungstenite::connect_async(request).await
 }
@@ -413,7 +412,11 @@ mod tests {
         let rgpui_term::ExternalHandles { feed, .. } =
             builder.take_external_handles().expect("外联句柄");
         let (up_tx, up_rx) = mpsc::unbounded_channel();
-        (crate::session::session_log::LoggingFeed::new(feed, log), up_tx, up_rx)
+        (
+            crate::session::session_log::LoggingFeed::new(feed, log),
+            up_tx,
+            up_rx,
+        )
     }
 
     /// 起一个回显 WebSocket 服务：Binary / Text 帧原样回写，收帧上报。
@@ -487,9 +490,7 @@ mod tests {
         assert!(started.load(Ordering::SeqCst));
 
         // 上行按键 → Binary 帧，服务器必须原样收到。
-        up_tx
-            .send(PtyBoundMessage::Input(b"hi".to_vec()))
-            .unwrap();
+        up_tx.send(PtyBoundMessage::Input(b"hi".to_vec())).unwrap();
         let received = tokio::time::timeout(Duration::from_secs(5), got_rx.recv())
             .await
             .expect("等服务器收帧超时")
@@ -527,9 +528,7 @@ mod tests {
             .await
             .expect("ready 超时")
             .expect("ready 关闭");
-        up_tx
-            .send(PtyBoundMessage::Input(b"raw".to_vec()))
-            .unwrap();
+        up_tx.send(PtyBoundMessage::Input(b"raw".to_vec())).unwrap();
         let received = tokio::time::timeout(Duration::from_secs(5), got_rx.recv())
             .await
             .expect("等服务器收帧超时")
@@ -694,10 +693,7 @@ mod tests {
 
     #[test]
     fn downlink_frames_are_decoded_per_gateway() {
-        assert_eq!(
-            decode_downlink(Gateway::Raw, b"\x00\x01"),
-            Some(vec![0, 1])
-        );
+        assert_eq!(decode_downlink(Gateway::Raw, b"\x00\x01"), Some(vec![0, 1]));
         // ttyd：'0' 开头是输出；标题帧（'1'）与偏好帧（'2'）丢弃。
         assert_eq!(
             decode_downlink(Gateway::Ttyd, b"0hello"),

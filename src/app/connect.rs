@@ -988,8 +988,9 @@ impl RuTermApp {
         let path = params.effective_path();
         let url = crate::protocols::ws::build_url(&host, port, &path, params.tls);
         // 自动识别且路径留空：先试网关默认 /ws，失败再回退根路径（原始字节服务常见）。
-        let fallback = (params.mode == crate::sessions::WsMode::Auto && !params.has_explicit_path())
-            .then(|| crate::protocols::ws::build_url(&host, port, "/", params.tls));
+        let fallback = (params.mode == crate::sessions::WsMode::Auto
+            && !params.has_explicit_path())
+        .then(|| crate::protocols::ws::build_url(&host, port, "/", params.tls));
         let resume = Resume::Ws {
             host: host.clone(),
             port,

@@ -191,7 +191,8 @@ impl RuTermApp {
                         .disabled(sort != SidebarSort::Manual),
                     )
                     .separator();
-                menu = menu.item(Self::menu_item(
+                menu = menu
+                    .item(Self::menu_item(
                         entity.clone(),
                         "Ping",
                         None,

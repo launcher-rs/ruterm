@@ -100,13 +100,8 @@ pub async fn connect(config: Config) -> Result<Session> {
             let mut failures: Vec<(SecurityMode, String)> = Vec::new();
             loop {
                 let has_fallback = attempts.len() > 0;
-                let result = run_session(
-                    current,
-                    &name,
-                    &mut command_rx,
-                    &event_tx,
-                    &thread_latest,
-                );
+                let result =
+                    run_session(current, &name, &mut command_rx, &event_tx, &thread_latest);
                 match result {
                     Ok(AttemptResult::Retry { reason }) if has_fallback => {
                         log::warn!(
@@ -115,9 +110,8 @@ pub async fn connect(config: Config) -> Result<Session> {
                             mode.label()
                         );
                         failures.push((mode, reason));
-                        let (next_mode, next_config) = attempts
-                            .next()
-                            .expect("has_fallback 保证还有下一档配置");
+                        let (next_mode, next_config) =
+                            attempts.next().expect("has_fallback 保证还有下一档配置");
                         mode = next_mode;
                         current = next_config;
                         continue;
@@ -587,10 +581,7 @@ enum Output {
     /// 画面已更新，按节流规则决定何时发布。
     Dirty,
     /// 连接结束。`retry` 表示首帧前握手失败，值得换安全档位重连。
-    Ended {
-        reason: String,
-        retry: bool,
-    },
+    Ended { reason: String, retry: bool },
 }
 
 /// 判断首帧前的一次失败是否值得换安全档位重试。
@@ -1175,8 +1166,7 @@ mod tests {
             domain: None,
             size: (1280, 800),
         };
-        let client =
-            build_client_config(&config, SecurityMode::Negotiated).expect("配置有效");
+        let client = build_client_config(&config, SecurityMode::Negotiated).expect("配置有效");
         let codecs = &client
             .connector()
             .bitmap
@@ -1204,11 +1194,13 @@ mod tests {
             domain: None,
             size: (1280, 800),
         };
-        let client =
-            build_client_config(&config, SecurityMode::Negotiated).expect("配置有效");
+        let client = build_client_config(&config, SecurityMode::Negotiated).expect("配置有效");
         let connector = client.connector();
         assert!(connector.enable_tls, "必须广告 TLS 才能连没有 NLA 的 xrdp");
-        assert!(connector.enable_credssp, "支持 NLA 的 Windows 服务端仍应走 CredSSP");
+        assert!(
+            connector.enable_credssp,
+            "支持 NLA 的 Windows 服务端仍应走 CredSSP"
+        );
         // 默认安装的 xrdp 在协商阶段选 SSL/TLS-alone（issue #314），广告 TLS 即可连上，
         // 无需请求明文标准安全。
     }
@@ -1240,11 +1232,20 @@ mod tests {
         assert!(is_retryable_failure(tls, false));
         assert!(!is_retryable_failure(tls, true));
         // 协商层面的失败：换档有救（纯 TLS 档走的是另一条协商路径）。
-        assert!(is_retryable_failure("[can't satisfy server security settings] general error", false));
+        assert!(is_retryable_failure(
+            "[can't satisfy server security settings] general error",
+            false
+        ));
         assert!(is_retryable_failure("HYBRID_REQUIRED_BY_SERVER", false));
         // 网络层致命错误：换档位救不了。
-        assert!(!is_retryable_failure("Connection refused (os error 111)", false));
-        assert!(!is_retryable_failure("Network is unreachable (os error 101)", false));
+        assert!(!is_retryable_failure(
+            "Connection refused (os error 111)",
+            false
+        ));
+        assert!(!is_retryable_failure(
+            "Network is unreachable (os error 101)",
+            false
+        ));
         assert!(!is_retryable_failure("connection timed out", false));
     }
 
@@ -1277,7 +1278,10 @@ mod tests {
     #[ignore = "需要可连通的真实 RDP 服务器"]
     fn probe_live_security_negotiation() {
         let host = std::env::var("RDP_PROBE_HOST").unwrap_or_else(|_| "192.168.31.6".to_owned());
-        let port: u16 = std::env::var("RDP_PROBE_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(3389);
+        let port: u16 = std::env::var("RDP_PROBE_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3389);
         let username = std::env::var("RDP_PROBE_USER").unwrap_or_else(|_| "ubuntu".to_owned());
         let password = std::env::var("RDP_PROBE_PASS").unwrap_or_default();
         for mode in SecurityMode::ALL {

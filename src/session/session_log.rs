@@ -198,7 +198,10 @@ mod tests {
         let content = wait_for_content(&files[0], "hello 世界\r\n".as_bytes());
         assert_eq!(content, b"hello \xe4\xb8\x96\xe7\x95\x8c\r\n");
         let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.ends_with("-ssh-host_22.log"), "文件名含净化后的 stem：{name}");
+        assert!(
+            name.ends_with("-ssh-host_22.log"),
+            "文件名含净化后的 stem：{name}"
+        );
         assert!(name.starts_with("20"), "文件名以 UTC 年份开头：{name}");
     }
 

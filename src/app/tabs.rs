@@ -506,7 +506,17 @@ impl RuTermApp {
                     }
                     _ => (host, port, source),
                 };
-                self.start_tcp(id, title, host, port, source, retry_attempt, true, window, cx);
+                self.start_tcp(
+                    id,
+                    title,
+                    host,
+                    port,
+                    source,
+                    retry_attempt,
+                    true,
+                    window,
+                    cx,
+                );
             }
             Resume::Ws {
                 host,
@@ -532,7 +542,16 @@ impl RuTermApp {
                     _ => (host, port, source),
                 };
                 self.start_ws(
-                    id, title, host, port, params, source, retry_attempt, true, window, cx,
+                    id,
+                    title,
+                    host,
+                    port,
+                    params,
+                    source,
+                    retry_attempt,
+                    true,
+                    window,
+                    cx,
                 );
             }
             Resume::Serial {
@@ -555,7 +574,17 @@ impl RuTermApp {
                     }
                     _ => (device, source),
                 };
-                self.start_serial(id, title, device, params, source, retry_attempt, true, window, cx);
+                self.start_serial(
+                    id,
+                    title,
+                    device,
+                    params,
+                    source,
+                    retry_attempt,
+                    true,
+                    window,
+                    cx,
+                );
             }
         }
     }

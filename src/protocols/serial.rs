@@ -35,9 +35,14 @@ pub(crate) fn available_ports() -> Vec<String> {
     let mut ports: Vec<String> = serialport::available_ports()
         .map(|ports| ports.into_iter().map(|port| port.port_name).collect())
         .unwrap_or_default();
-    ports.sort_by_key(|name| match name.strip_prefix("COM").and_then(|num| num.parse::<u32>().ok()) {
-        Some(num) => (0u8, num, String::new()),
-        None => (1, 0, name.clone()),
+    ports.sort_by_key(|name| {
+        match name
+            .strip_prefix("COM")
+            .and_then(|num| num.parse::<u32>().ok())
+        {
+            Some(num) => (0u8, num, String::new()),
+            None => (1, 0, name.clone()),
+        }
     });
     ports.dedup();
     ports
@@ -93,7 +98,16 @@ pub fn start<C: AppContext>(
     let closing_feed = feed.clone();
     let started_flag = started.clone();
     let join = rgpui::tokio::Tokio::spawn_result(cx, async move {
-        let result = run(device, params, feed, ui_rx, started_flag, disconnect_rx, ready_tx).await;
+        let result = run(
+            device,
+            params,
+            feed,
+            ui_rx,
+            started_flag,
+            disconnect_rx,
+            ready_tx,
+        )
+        .await;
         if let Err(error) = &result {
             closing_feed.feed(
                 format!(
@@ -295,7 +309,10 @@ mod tests {
         assert_eq!(summary("COM3", &params), "COM3（9600 8-O/1）");
         params.parity = SerialParity::Even;
         params.stop_bits = 2;
-        assert_eq!(summary("/dev/ttyUSB0", &params), "/dev/ttyUSB0（9600 8-E/2）");
+        assert_eq!(
+            summary("/dev/ttyUSB0", &params),
+            "/dev/ttyUSB0（9600 8-E/2）"
+        );
     }
 
     /// 准备一份会话句柄包装（外联终端下行通道 + 测试上行通道）。
@@ -304,8 +321,7 @@ mod tests {
         mpsc::UnboundedSender<PtyBoundMessage>,
         mpsc::UnboundedReceiver<PtyBoundMessage>,
     ) {
-        let mut builder =
-            rgpui_term::TerminalBuilder::new_external(None).expect("外联后端");
+        let mut builder = rgpui_term::TerminalBuilder::new_external(None).expect("外联后端");
         let rgpui_term::ExternalHandles { feed, .. } =
             builder.take_external_handles().expect("外联句柄");
         let (up_tx, up_rx) = mpsc::unbounded_channel();

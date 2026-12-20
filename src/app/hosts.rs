@@ -456,9 +456,11 @@ impl RuTermApp {
     /// 机器的代表端点可能是 RDP，所以从整台机器的端点里找 SSH 那条。
     pub(super) fn ask_reset_trust(&mut self, id: i64, cx: &mut Context<Self>) {
         let ids = self.machine_member_ids(id);
-        let ssh_id = self.hosts.iter().find(|host| {
-            ids.contains(&host.id) && host.protocol == ProtocolKind::Ssh
-        }).map(|host| host.id);
+        let ssh_id = self
+            .hosts
+            .iter()
+            .find(|host| ids.contains(&host.id) && host.protocol == ProtocolKind::Ssh)
+            .map(|host| host.id);
         if let Some(ssh_id) = ssh_id {
             self.confirm_trust = Some(ssh_id);
             cx.notify();
@@ -1288,7 +1290,9 @@ impl RuTermApp {
         // 同一协议出现多次（同机不同端口 / 用户）时，chip 上补地址用于区分。
         let mut protocol_counts: HashMap<ProtocolKind, usize> = HashMap::new();
         for &index in &group.members {
-            *protocol_counts.entry(self.hosts[index].protocol).or_insert(0) += 1;
+            *protocol_counts
+                .entry(self.hosts[index].protocol)
+                .or_insert(0) += 1;
         }
         let mut chips = h_flex().flex_shrink_0().gap_1();
         for &index in &group.members {
@@ -1322,65 +1326,77 @@ impl RuTermApp {
             );
         }
 
-        Self::row_base(SharedString::from(format!("{row_prefix}{id}")), pal, px(22.0))
-            // 双击才连接：手快点两下不会误开两条会话。
-            .on_double_click(cx.listener(move |this, _, window, cx| {
-                this.click_host(id, window, cx);
-            }))
-            .child(
-                Icon::new(Self::host_icon(primary))
-                    .small()
-                    .text_color(if primary.favorite { pal.accent } else { pal.muted }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .text_ellipsis()
-                            .font_weight(rgpui::FontWeight(500.0))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_ellipsis()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(Self::machine_subtitle(primary)),
-                    ),
-            )
-            // 协议小标签始终显示：单协议主机也能一眼看出是 SSH 还是 RDP/VNC/Telnet。
-            .child(chips)
-            .child(
-                div()
-                    .id(SharedString::from(format!("{row_prefix}fav-{id}")))
-                    .flex_shrink_0()
-                    .text_sm()
-                    .px_1()
-                    .text_color(if primary.favorite { pal.accent } else { pal.muted })
-                    .child(fav_glyph)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_favorite(id, cx))),
-            )
-            .context_menu(move |menu, window, cx| {
-                Self::context_menu(
-                    MenuTarget::HostId(id),
-                    groups.clone(),
-                    current.clone(),
-                    sort,
-                    entity.clone(),
-                    menu,
-                    window,
-                    cx,
+        Self::row_base(
+            SharedString::from(format!("{row_prefix}{id}")),
+            pal,
+            px(22.0),
+        )
+        // 双击才连接：手快点两下不会误开两条会话。
+        .on_double_click(cx.listener(move |this, _, window, cx| {
+            this.click_host(id, window, cx);
+        }))
+        .child(
+            Icon::new(Self::host_icon(primary))
+                .small()
+                .text_color(if primary.favorite {
+                    pal.accent
+                } else {
+                    pal.muted
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_ellipsis()
+                        .font_weight(rgpui::FontWeight(500.0))
+                        .child(title),
                 )
-            })
-            .into_any_element()
+                .child(
+                    div()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child(Self::machine_subtitle(primary)),
+                ),
+        )
+        // 协议小标签始终显示：单协议主机也能一眼看出是 SSH 还是 RDP/VNC/Telnet。
+        .child(chips)
+        .child(
+            div()
+                .id(SharedString::from(format!("{row_prefix}fav-{id}")))
+                .flex_shrink_0()
+                .text_sm()
+                .px_1()
+                .text_color(if primary.favorite {
+                    pal.accent
+                } else {
+                    pal.muted
+                })
+                .child(fav_glyph)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_favorite(id, cx))),
+        )
+        .context_menu(move |menu, window, cx| {
+            Self::context_menu(
+                MenuTarget::HostId(id),
+                groups.clone(),
+                current.clone(),
+                sort,
+                entity.clone(),
+                menu,
+                window,
+                cx,
+            )
+        })
+        .into_any_element()
     }
 
     /// 主机分组树：内置「本地终端」→ 各自定义分组 → 未分组 → 空白区。
@@ -1524,12 +1540,7 @@ impl RuTermApp {
                             .xsmall()
                             .text_color(pal.muted),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(pal.accent)
-                                .child("★"),
-                        )
+                        .child(div().flex_shrink_0().text_color(pal.accent).child("★"))
                         .child(div().flex_1().min_w_0().child(tr!(cx, "收藏")))
                         .child(
                             div()

@@ -15,8 +15,8 @@ use crate::MacroManager as OpenMacroManager;
 use crate::tr;
 use crate::{
     BroadcastCommand, CloseSplit, CloseTab, FindInTerminal, LockVault, NewHost, NewLocalTerminal,
-    NextTab, OpenForward, OpenSettings, PrevTab, SplitDown, SplitRight,
-    ToggleFilePanel, ToggleLocalPanel, ToggleSidebar, ToggleSyncInput,
+    NextTab, OpenForward, OpenSettings, PrevTab, SplitDown, SplitRight, ToggleFilePanel,
+    ToggleLocalPanel, ToggleSidebar, ToggleSyncInput,
 };
 
 use super::*;
@@ -489,47 +489,40 @@ impl RuTermApp {
                 let terminal = terminal.clone();
                 let theme_entity = theme_entity.clone();
                 let menu = menu
-                    .submenu(
-                        tr!(cx, "主题"),
-                        window,
-                        cx,
-                        move |menu, _window, cx| {
-                            let entity = theme_entity.clone();
-                            let current = appearance::ui_theme_key(cx);
-                            let themes: Vec<(SharedString, String)> = ThemeRegistry::global(cx)
-                                .sorted_themes()
-                                .into_iter()
-                                .map(|config| {
-                                    let key = match config.name.as_ref() {
-                                        "Default Light" => "light".to_string(),
-                                        "Default Dark" => "dark".to_string(),
-                                        other => other.to_string(),
-                                    };
-                                    (config.name.clone(), key)
-                                })
-                                .collect();
-                            let mut menu = menu.scrollable(true);
-                            for (name, key) in themes {
-                                let label: SharedString = match name.as_ref() {
-                                    "Default Light" => tr!(cx, "默认亮色"),
-                                    "Default Dark" => tr!(cx, "默认暗色"),
-                                    _ => name,
+                    .submenu(tr!(cx, "主题"), window, cx, move |menu, _window, cx| {
+                        let entity = theme_entity.clone();
+                        let current = appearance::ui_theme_key(cx);
+                        let themes: Vec<(SharedString, String)> = ThemeRegistry::global(cx)
+                            .sorted_themes()
+                            .into_iter()
+                            .map(|config| {
+                                let key = match config.name.as_ref() {
+                                    "Default Light" => "light".to_string(),
+                                    "Default Dark" => "dark".to_string(),
+                                    other => other.to_string(),
                                 };
-                                let checked = current == key;
-                                let entity = entity.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(label)
-                                        .checked(checked)
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.set_ui_theme(&key, window, cx);
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        },
-                    )
+                                (config.name.clone(), key)
+                            })
+                            .collect();
+                        let mut menu = menu.scrollable(true);
+                        for (name, key) in themes {
+                            let label: SharedString = match name.as_ref() {
+                                "Default Light" => tr!(cx, "默认亮色"),
+                                "Default Dark" => tr!(cx, "默认暗色"),
+                                _ => name,
+                            };
+                            let checked = current == key;
+                            let entity = entity.clone();
+                            menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.set_ui_theme(&key, window, cx);
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    })
                     .separator();
                 let menu = crate::i18n::LANGUAGES
                     .iter()
@@ -589,15 +582,13 @@ impl RuTermApp {
                 move |menu, _, _| {
                     let mut menu = menu;
                     for (i, title) in super::docs_view::doc_titles().enumerate() {
-                        menu = menu.item(
-                            PopupMenuItem::new(SharedString::from(title)).on_click(
-                                move |_, _, cx| {
-                                    if let Err(err) = super::docs_view::open_docs_window(cx, i) {
-                                        eprintln!("打开文档窗口失败: {err}");
-                                    }
-                                },
-                            ),
-                        );
+                        menu = menu.item(PopupMenuItem::new(SharedString::from(title)).on_click(
+                            move |_, _, cx| {
+                                if let Err(err) = super::docs_view::open_docs_window(cx, i) {
+                                    eprintln!("打开文档窗口失败: {err}");
+                                }
+                            },
+                        ));
                     }
                     menu
                 },

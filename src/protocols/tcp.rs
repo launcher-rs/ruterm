@@ -162,7 +162,11 @@ mod tests {
         let rgpui_term::ExternalHandles { feed, .. } =
             builder.take_external_handles().expect("外联句柄");
         let (up_tx, up_rx) = mpsc::unbounded_channel();
-        (crate::session::session_log::LoggingFeed::new(feed, log), up_tx, up_rx)
+        (
+            crate::session::session_log::LoggingFeed::new(feed, log),
+            up_tx,
+            up_rx,
+        )
     }
 
     /// 起一个记录收字节的回显服务器：连上先推一条欢迎语（确定性的下行样本），

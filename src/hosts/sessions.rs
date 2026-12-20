@@ -546,7 +546,9 @@ impl SessionStore {
         });
         let name = match settings {
             None => "dark".to_string(),
-            Some(settings) if !settings.theme.trim().is_empty() => settings.theme.trim().to_string(),
+            Some(settings) if !settings.theme.trim().is_empty() => {
+                settings.theme.trim().to_string()
+            }
             Some(settings) if settings.dark() => "dark".to_string(),
             Some(_) => "light".to_string(),
         };
@@ -944,10 +946,7 @@ mod tests {
             HostExtras::default()
         );
         assert_eq!(
-            device
-                .extras
-                .relevant_to(ProtocolKind::Serial)
-                .serial,
+            device.extras.relevant_to(ProtocolKind::Serial).serial,
             Some(SerialParams::default())
         );
         // 落盘再读回：旧版本 JSON 没有 extras 字段时按全默认处理。

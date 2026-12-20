@@ -5,13 +5,13 @@ use rgpui::input_ui::{Input, InputContentType, InputState};
 use rgpui::prelude::*;
 use rgpui::{
     AnyElement, Button, ButtonVariants, Context, Entity, FontWeight, Icon, IconName,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollableElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, h_flex, px, v_flex,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollableElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, h_flex, px, v_flex,
 };
 
 use crate::NewHost;
 use crate::sessions::{
-    AuthMethod, HostConfig, HostExtras, ProtocolKind, SerialFlow, SerialParity, SerialParams,
+    AuthMethod, HostConfig, HostExtras, ProtocolKind, SerialFlow, SerialParams, SerialParity,
     WsMode, WsParams,
 };
 use crate::tr;
@@ -962,13 +962,13 @@ impl RuTermApp {
                                                 tr!(cx, "新建主机")
                                             }),
                                     )
-                                    .child(
-                                        div().text_xs().text_color(pal.muted).child(if editing {
+                                    .child(div().text_xs().text_color(pal.muted).child(
+                                        if editing {
                                             tr!(cx, "修改连接参数，保存后立即生效")
                                         } else {
                                             tr!(cx, "配置连接信息，保存后出现在主机列表")
-                                        }),
-                                    ),
+                                        },
+                                    )),
                             )
                             .child(
                                 Button::new("close-form")
@@ -1072,10 +1072,7 @@ impl RuTermApp {
             .children(OPTIONS.into_iter().map(|option| {
                 let selected = form.protocol == option;
                 h_flex()
-                    .id(SharedString::from(format!(
-                        "protocol-{}",
-                        option.label()
-                    )))
+                    .id(SharedString::from(format!("protocol-{}", option.label())))
                     .px_3()
                     .py_1()
                     .gap_1()
@@ -1083,11 +1080,7 @@ impl RuTermApp {
                     .rounded(px(5.0))
                     .cursor_pointer()
                     .text_sm()
-                    .bg(if selected {
-                        pal.accent
-                    } else {
-                        pal.segment_bg
-                    })
+                    .bg(if selected { pal.accent } else { pal.segment_bg })
                     .text_color(if selected {
                         cx.theme().primary_foreground
                     } else {
@@ -1143,8 +1136,7 @@ impl RuTermApp {
             form.port.update(cx, |state, cx| {
                 state.set_value(String::new(), window, cx);
             });
-        } else if next_port != 0
-            && (port_now == previous || port_now.is_empty() || port_now == "0")
+        } else if next_port != 0 && (port_now == previous || port_now.is_empty() || port_now == "0")
         {
             // 端口仍是旧协议默认值（或空）时才联动；用户手填的端口保留。
             form.port.update(cx, |state, cx| {
@@ -1198,20 +1190,9 @@ impl RuTermApp {
                             .xsmall()
                             .text_color(if is_active { pal.accent } else { pal.muted }),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .child(section_label(cx, section)),
-                    )
+                    .child(div().flex_1().text_sm().child(section_label(cx, section)))
                     .when(customized, |this| {
-                        this.child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(pal.accent),
-                        )
+                        this.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(pal.accent))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(form) = this.new_host.as_mut() {
@@ -1274,21 +1255,19 @@ impl RuTermApp {
                             pal,
                         )))
                     })
-                    .when(matches!(protocol, ProtocolKind::Ssh | ProtocolKind::Rdp), |this| {
-                        this.child(div().flex_1().child(labeled_field(
-                            tr!(cx, "用户名"),
-                            &form.user,
-                            pal,
-                        )))
-                    }),
+                    .when(
+                        matches!(protocol, ProtocolKind::Ssh | ProtocolKind::Rdp),
+                        |this| {
+                            this.child(div().flex_1().child(labeled_field(
+                                tr!(cx, "用户名"),
+                                &form.user,
+                                pal,
+                            )))
+                        },
+                    ),
             );
         if matches!(protocol, ProtocolKind::Rdp | ProtocolKind::Vnc) {
-            column = column.child(desktop_password_block(
-                cx,
-                self.vault.is_some(),
-                form,
-                pal,
-            ));
+            column = column.child(desktop_password_block(cx, self.vault.is_some(), form, pal));
         }
         column
             .child(self.render_group_jump_row(cx, form, protocol))
@@ -1388,10 +1367,7 @@ impl RuTermApp {
                                     .selected(selected)
                                     .w_full()
                                     .on_change(move |index, _name, _window, cx| {
-                                        let jump = change_ids
-                                            .get(index)
-                                            .copied()
-                                            .flatten();
+                                        let jump = change_ids.get(index).copied().flatten();
                                         entity.update(cx, |this, cx| {
                                             if let Some(form) = this.new_host.as_mut() {
                                                 form.jump = jump;
@@ -1424,51 +1400,48 @@ impl RuTermApp {
             .gap_3()
             .child(section_header(
                 tr!(cx, "认证"),
-                tr!(cx, "选择 SSH 认证方式；私钥与口令只在保存后写入本地加密凭据库，绝不落明文"),
+                tr!(
+                    cx,
+                    "选择 SSH 认证方式；私钥与口令只在保存后写入本地加密凭据库，绝不落明文"
+                ),
                 pal,
             ))
             .child(
                 v_flex()
                     .gap_1()
                     .child(div().text_sm().child(tr!(cx, "认证方式")))
-                    .child(h_flex().gap_2().children(methods.into_iter().map(
-                        |method| {
-                            let auth_id = SharedString::from(format!(
-                                "auth-{}",
-                                auth_label(cx, method)
-                            ));
-                            let is_selected = method == selected;
-                            div()
-                                .id(auth_id)
-                                .px_3()
-                                .py_1()
-                                .rounded(px(5.0))
-                                .text_sm()
-                                .cursor_pointer()
-                                .bg(if is_selected {
-                                    pal.accent
-                                } else {
-                                    pal.segment_bg
-                                })
-                                // 选中段文字用主题的 primary_foreground（与主按钮同规则），
-                                // 否则强调色底上会沿用默认文字色导致看不清。
-                                .text_color(if is_selected {
-                                    cx.theme().primary_foreground
-                                } else {
-                                    pal.text
-                                })
-                                .when(is_selected, |this| {
-                                    this.font_weight(FontWeight::BOLD)
-                                })
-                                .child(auth_label(cx, method))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(form) = this.new_host.as_mut() {
-                                        form.auth = method;
-                                    }
-                                    cx.notify();
-                                }))
-                        },
-                    ))),
+                    .child(h_flex().gap_2().children(methods.into_iter().map(|method| {
+                        let auth_id =
+                            SharedString::from(format!("auth-{}", auth_label(cx, method)));
+                        let is_selected = method == selected;
+                        div()
+                            .id(auth_id)
+                            .px_3()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .text_sm()
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                pal.accent
+                            } else {
+                                pal.segment_bg
+                            })
+                            // 选中段文字用主题的 primary_foreground（与主按钮同规则），
+                            // 否则强调色底上会沿用默认文字色导致看不清。
+                            .text_color(if is_selected {
+                                cx.theme().primary_foreground
+                            } else {
+                                pal.text
+                            })
+                            .when(is_selected, |this| this.font_weight(FontWeight::BOLD))
+                            .child(auth_label(cx, method))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(form) = this.new_host.as_mut() {
+                                    form.auth = method;
+                                }
+                                cx.notify();
+                            }))
+                    }))),
             );
         if selected != AuthMethod::IdentityFile {
             return column.into_any_element();
@@ -1676,12 +1649,7 @@ impl RuTermApp {
         pal: &Palette,
     ) -> AnyElement {
         let options: Vec<SharedString> = std::iter::once(tr!(cx, "手动输入…"))
-            .chain(
-                form.serial_ports
-                    .iter()
-                    .cloned()
-                    .map(SharedString::from),
-            )
+            .chain(form.serial_ports.iter().cloned().map(SharedString::from))
             .collect();
         let current = form.host.read(cx).value().trim().to_string();
         let selected = form
@@ -1735,17 +1703,18 @@ impl RuTermApp {
             .gap_3()
             .child(section_header(
                 tr!(cx, "串口"),
-                tr!(cx, "连接本机串口设备（COM 口 / USB 转串口），用于路由器、开发板 Console 等"),
+                tr!(
+                    cx,
+                    "连接本机串口设备（COM 口 / USB 转串口），用于路由器、开发板 Console 等"
+                ),
                 pal,
             ))
             .child(picker);
         if form.serial_ports.is_empty() {
-            column = column.child(
-                div().text_xs().text_color(pal.muted).child(tr!(
-                    cx,
-                    "未检测到串口，可在「会话」页手动填写设备路径（如 COM3 / /dev/ttyUSB0）"
-                )),
-            );
+            column = column.child(div().text_xs().text_color(pal.muted).child(tr!(
+                cx,
+                "未检测到串口，可在「会话」页手动填写设备路径（如 COM3 / /dev/ttyUSB0）"
+            )));
         }
         column
             .child(serial_params_block(cx, form))
@@ -1760,10 +1729,7 @@ impl RuTermApp {
         pal: &Palette,
     ) -> AnyElement {
         const MODES: [WsMode; 4] = [WsMode::Auto, WsMode::Raw, WsMode::Ttyd, WsMode::Gotty];
-        let labels: Vec<SharedString> = MODES
-            .iter()
-            .map(|mode| ws_mode_label(cx, *mode))
-            .collect();
+        let labels: Vec<SharedString> = MODES.iter().map(|mode| ws_mode_label(cx, *mode)).collect();
         let selected = MODES
             .iter()
             .position(|mode| *mode == form.ws_mode)
@@ -1772,7 +1738,10 @@ impl RuTermApp {
             .gap_3()
             .child(section_header(
                 tr!(cx, "WebSocket"),
-                tr!(cx, "连接远程 Web 终端网关（ttyd / GoTTY）或自定义 WebSocket 后端"),
+                tr!(
+                    cx,
+                    "连接远程 Web 终端网关（ttyd / GoTTY）或自定义 WebSocket 后端"
+                ),
                 pal,
             ))
             .child(labeled_select(
@@ -1884,10 +1853,7 @@ impl RuTermApp {
             return;
         }
         for host in &mut self.hosts {
-            host.extras = self
-                .host_extras
-                .of(host.id)
-                .relevant_to(host.protocol);
+            host.extras = self.host_extras.of(host.id).relevant_to(host.protocol);
         }
     }
 
@@ -1976,19 +1942,10 @@ fn estimated_section_height(protocol: ProtocolKind, auth: AuthMethod, section: F
 }
 
 /// 分栏标题 + 一行说明（WindTerm 表单页顶部同款结构）。
-fn section_header(
-    title: SharedString,
-    description: SharedString,
-    pal: &Palette,
-) -> AnyElement {
+fn section_header(title: SharedString, description: SharedString, pal: &Palette) -> AnyElement {
     v_flex()
         .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight(600.0))
-                .child(title),
-        )
+        .child(div().text_sm().font_weight(FontWeight(600.0)).child(title))
         .child(div().text_xs().text_color(pal.muted).child(description))
         .into_any_element()
 }
@@ -2109,14 +2066,13 @@ fn desktop_password_block(
                         .gap_2()
                         .items_center()
                         .when(vault_available, |this| {
-                            this.cursor_pointer().on_click(cx.listener(
-                                |this, _, _, cx| {
+                            this.cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(form) = this.new_host.as_mut() {
                                         form.save_secret = !form.save_secret;
                                         cx.notify();
                                     }
-                                },
-                            ))
+                                }))
                         })
                         .child(
                             div()
@@ -2205,11 +2161,8 @@ fn serial_params_block(cx: &Context<RuTermApp>, form: &NewHostForm) -> AnyElemen
         .position(|bits| *bits == form.data_bits)
         .unwrap_or(3);
     const PARITIES: [SerialParity; 3] = [SerialParity::None, SerialParity::Odd, SerialParity::Even];
-    let parity_labels: Vec<SharedString> = vec![
-        tr!(cx, "无"),
-        tr!(cx, "奇校验"),
-        tr!(cx, "偶校验"),
-    ];
+    let parity_labels: Vec<SharedString> =
+        vec![tr!(cx, "无"), tr!(cx, "奇校验"), tr!(cx, "偶校验")];
     let parity_selected = PARITIES
         .iter()
         .position(|parity| *parity == form.parity)
@@ -2240,58 +2193,50 @@ fn serial_params_block(cx: &Context<RuTermApp>, form: &NewHostForm) -> AnyElemen
         .child(
             h_flex()
                 .gap_2()
-                .child(
-                    div().flex_1().child(labeled_select(
-                        cx,
-                        "serial-baud",
-                        tr!(cx, "波特率"),
-                        baud_labels,
-                        baud_selected,
-                        move |index, form| {
-                            form.baud = BAUDS.get(index).copied().unwrap_or(115_200);
-                        },
-                    )),
-                )
-                .child(
-                    div().flex_1().child(labeled_select(
-                        cx,
-                        "serial-data-bits",
-                        tr!(cx, "数据位"),
-                        data_labels,
-                        data_selected,
-                        move |index, form| {
-                            form.data_bits = DATA_BITS.get(index).copied().unwrap_or(8);
-                        },
-                    )),
-                ),
+                .child(div().flex_1().child(labeled_select(
+                    cx,
+                    "serial-baud",
+                    tr!(cx, "波特率"),
+                    baud_labels,
+                    baud_selected,
+                    move |index, form| {
+                        form.baud = BAUDS.get(index).copied().unwrap_or(115_200);
+                    },
+                )))
+                .child(div().flex_1().child(labeled_select(
+                    cx,
+                    "serial-data-bits",
+                    tr!(cx, "数据位"),
+                    data_labels,
+                    data_selected,
+                    move |index, form| {
+                        form.data_bits = DATA_BITS.get(index).copied().unwrap_or(8);
+                    },
+                ))),
         )
         .child(
             h_flex()
                 .gap_2()
-                .child(
-                    div().flex_1().child(labeled_select(
-                        cx,
-                        "serial-parity",
-                        tr!(cx, "校验位"),
-                        parity_labels,
-                        parity_selected,
-                        move |index, form| {
-                            form.parity = PARITIES.get(index).copied().unwrap_or_default();
-                        },
-                    )),
-                )
-                .child(
-                    div().flex_1().child(labeled_select(
-                        cx,
-                        "serial-stop-bits",
-                        tr!(cx, "停止位"),
-                        stop_labels,
-                        stop_selected,
-                        move |index, form| {
-                            form.stop_bits = STOP_BITS.get(index).copied().unwrap_or(1);
-                        },
-                    )),
-                ),
+                .child(div().flex_1().child(labeled_select(
+                    cx,
+                    "serial-parity",
+                    tr!(cx, "校验位"),
+                    parity_labels,
+                    parity_selected,
+                    move |index, form| {
+                        form.parity = PARITIES.get(index).copied().unwrap_or_default();
+                    },
+                )))
+                .child(div().flex_1().child(labeled_select(
+                    cx,
+                    "serial-stop-bits",
+                    tr!(cx, "停止位"),
+                    stop_labels,
+                    stop_selected,
+                    move |index, form| {
+                        form.stop_bits = STOP_BITS.get(index).copied().unwrap_or(1);
+                    },
+                ))),
         )
         .child(labeled_select(
             cx,
