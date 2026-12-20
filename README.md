@@ -8,12 +8,12 @@ Rust 编写的桌面远程连接工具：SSH 终端、本地 Shell、SFTP 文件
 
 ## 主要功能
 
-- **SSH 会话**：russh + 交互式 PTY（`xterm-256color`），支持 Agent、私钥、密码三种认证；私钥可引用本地文件，也可整份加密存入凭据库。
+- **SSH 会话**：russh + 交互式 PTY（`xterm-256color`），支持 Agent、私钥、密码三种认证；私钥可引用本地文件，也可整份加密存入凭据库。可选 X11 转发，把远端图形程序的窗口经加密通道显示到本地（详见 [`docs/ssh-x11-forwarding.md`](docs/ssh-x11-forwarding.md)）。
 - **本地终端**：自动探测 PowerShell 7 / Windows PowerShell / Git Bash / cmd / WSL（按发行版分条），可自定义起始目录、启动参数和环境变量。
 - **Telnet**：最小 IAC 协商、NAWS 窗口尺寸上报，用于 BBS / 网络设备。
 - **裸 TCP**：与任意 `host:port` 之间的原始字节双向搬运，上面不叠加任何协议（PuTTY 的 "Raw" 会话），用于串口服务器、预留端口的服务或手动调试二进制协议。
-- **WebSocket**：终端字节跑在 `ws://` / `wss://` 帧里，对接 websockify、Web 串口网关这类"只有浏览器才能开终端"的服务；路径与 TLS 在主机表单按主机保存。
-- **串口**：本地设备（COM3 / /dev/ttyUSB0）控制台，波特率 / 数据位 / 校验位 / 停止位 / 流控可选（默认 115200 8-N-1 无流控），用于路由器 / 开关 / 开发板的调试口。
+- **WebSocket**：终端字节跑在 `ws://` / `wss://` 帧里，对接 websockify、Web 串口网关这类"只有浏览器才能开终端"的服务。主机表单可选「对端类型」：**自动识别 / 原始字节 / ttyd / GoTTY**——自动识别按服务端回选的子协议自动进入对应网关，也能回落到 websockify 等原始字节服务；选 ttyd / GoTTY 时按各自的帧格式收发（含尺寸上报与 Ping 应答），可直连真实的 ttyd / webtty 终端。URL 路径与 TLS 按主机保存。（[服务端配置与连接参数](docs/remote-protocols.md)）
+- **串口**：本地设备（COM3 / /dev/ttyUSB0）控制台，波特率 / 数据位 / 校验位 / 停止位 / 流控可选（默认 115200 8-N-1 无流控），用于路由器 / 开关 / 开发板的调试口。主机表单会自动列出本机可用串口，可下拉选择或手动输入设备路径，并可刷新。
 - **会话日志**：可选把远程会话里远端返回的字节原样记到数据目录 `logs/` 下（设置 → 会话，默认关），一个会话一个文件，审计与留痕用；只记下行输出，上行按键（含密码输入）绝不落盘。
 - **多标签与分屏**：标签拖动排序、横向滚动、左右 / 上下分屏，同一主机开多个会话时自动在标签名后标出 `:2`、`:3` 加以区分（序号取最小空号，前面的会话关掉后已有标签的序号不变）；断线保留终端内容，可在原标签内回车重连，并按退避策略自动重连。
 - **SFTP 文件管理**：双栏浏览本机与远端目录，支持上传、下载、拖放、新建、重命名、删除；上传先写同目录暂存文件，校验完成后再提交，下载半途失败不会留下残缺文件。连续下载多个文件不必反复挑位置——行右键「下载」直接落到上次的保存目录（同名自动加序号，完成提示写全路径），要换目录用「下载到…（换目录）」。
@@ -26,7 +26,8 @@ Rust 编写的桌面远程连接工具：SSH 终端、本地 Shell、SFTP 文件
 - **右侧停靠区**：命令片段在上、命令历史在下共用一块停靠区，中间分隔条可上下拖动调整占比，拖左缘可改宽度；两个分区各自独立展开，全部收起时停靠区隐藏。还没有保存过片段时，打开片段面板会直接落在「内置命令」页，不会是一块空地。
 - **同步输入**：把当前终端的按键与粘贴实时写入其它在线会话，也可把一条命令发送到全部会话。
 - **主机管理**：「机器 + 协议端点」模型——一台机器是一等实体（独立机器名、收藏、整台删除），名下挂任意多个 SSH / RDP / VNC 等连接端点；列表一台机器一行，点各协议标签分别连接，右键可为机器补加协议；分组树、收藏置顶、手动 / 按名称 / 按最近连接排序、最近连接、局域网发现、`~/.ssh/config` 导入、主机配置 JSON 导入 / 导出。
-- **主题与语言**：明暗主题、中文 / English 界面，偏好随凭据库持久化。
+- **主题与语言**：「主题」二级菜单内置多套亮 / 暗配色随时切换（默认亮色为黑白风格），中文 / English 界面，偏好随凭据库持久化。
+- **内置文档与排障**：「帮助 → 文档」打开离线 Markdown 文档窗（可框选复制代码块），内置 RDP / VNC 连不上、SSH X11 转发、各协议服务端配置、Docker 测试环境等指南；远程桌面连接失败卡片的「查看排障文档」会按协议定位到对应指南。「帮助 → 检查更新…」可检查 GitHub 新版本、下载安装（支持镜像回退）。
 - **单实例与系统托盘**：关窗可隐藏到托盘继续保活；重复启动会把已有窗口带到前台。
 
 ## 安全与数据
@@ -63,6 +64,8 @@ ruterm -V | --version    # 打印版本号
 
 用户名缺省取 `$USER` / `$USERNAME`，端口缺省 22；密码通过环境变量 `RUTERM_PASSWORD` 提供，不接受命令行密码参数。不带参数启动即进入主界面。
 
+没有真实远端设备时，可用 Docker 一键起一个同时提供 SSH / VNC / TCP / WS / ttyd / GoTTY / 串口桥的测试容器，逐项验证各协议连接——步骤见 [`docs/docker-protocol-lab.md`](docs/docker-protocol-lab.md)；RDP / xrdp 另有独立的复现环境 [`docs/docker-xrdp-repro.md`](docs/docker-xrdp-repro.md)。
+
 ## 常用快捷键
 
 | 按键 | 动作 |
@@ -88,21 +91,26 @@ ruterm -V | --version    # 打印版本号
 ```
 src/
   main.rs         应用入口、动作绑定、窗口与托盘
-  app/            UI 与状态（主机、标签、文件、转发、设置、远程桌面）
-  session.rs      SSH / Telnet 会话生命周期
-  transfer.rs     SFTP 传输（暂存、校验、提交）
-  vault.rs        加密库、主密码、known_hosts
+  app/            UI 与状态（主机表单、标签、文件、转发、设置、文档、更新、停靠区）
+  protocols/      SSH / Telnet / TCP / WebSocket / 串口连接实现
+  session/        SSH / Telnet 会话生命周期
+  files/          SFTP 传输（暂存、校验、提交）与本地文件面板
   desktop/        RDP / VNC 后端
-  local_shell.rs  本机 Shell 探测与启动
-  snippets.rs     命令片段模型与校验
-  snippet_presets.rs 内置常用命令
-  completion.rs   终端输入补全的匹配与合并
-  history.rs      命令历史模型
-  sessions.rs     JSON 降级存储与设置持久化
-vendor/           少量上游依赖的本地修补版本（保留原许可证）
+  terminal/       终端渲染、输入补全、命令历史与片段
+  hosts/          主机与协议端点模型、持久化
+  vault/          加密库、主密码、known_hosts
+  support/        本地 Shell 探测、键宏、同步输入等辅助能力
+docker/protocol-lab/  全协议测试环境（Dockerfile 与验证脚本）
+vendor/               少量上游依赖的本地修补版本（保留原许可证）
 ```
 
-完整设计说明与路线图见 [`docs/design-roadmap.md`](docs/design-roadmap.md)，各版本的变化见 [`CHANGELOG.md`](CHANGELOG.md)。
+文档入口：
+
+- 设计说明与路线图：[`docs/design-roadmap.md`](docs/design-roadmap.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)
+- 各版本变化：[`CHANGELOG.md`](CHANGELOG.md)
+- 协议服务端配置与连接参数：[`docs/remote-protocols.md`](docs/remote-protocols.md)
+- 测试与复现：[`docs/testing-protocols.md`](docs/testing-protocols.md)、[`docs/docker-protocol-lab.md`](docs/docker-protocol-lab.md)、[`docs/docker-xrdp-repro.md`](docs/docker-xrdp-repro.md)
+- 排障指南：[`docs/rdp-troubleshooting.md`](docs/rdp-troubleshooting.md)、[`docs/vnc-troubleshooting.md`](docs/vnc-troubleshooting.md)
 
 ## 许可证
 
