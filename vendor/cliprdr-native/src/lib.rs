@@ -15,6 +15,15 @@ mod windows;
 #[cfg(windows)]
 pub use crate::windows::{HWND, WinClipboard, WinCliprdrError, WinCliprdrResult};
 
+// RuTerm 本地补丁：本机副本只保留 Windows 原生后端，但 ironrdp-client 0.2 在
+// cfg(target_os = "linux") 下无条件引用 LinuxClipboard，Linux CI 要编译整棵依赖树，
+// 缺了这个符号就编译失败。补一个恒定返回 Err 的占位类型，让上游按既有逻辑回退到
+// StubClipboard（即本副本「Linux 走 stub」的既定行为）。
+#[cfg(target_os = "linux")]
+mod linux_stub;
+#[cfg(target_os = "linux")]
+pub use crate::linux_stub::{LinuxClipboard, LinuxCliprdrError};
+
 /// 界面侧的上传进度登记（本机副本新增）：写剪贴板前登记，剪贴板线程办理时回报字节数。
 pub mod upload;
 
