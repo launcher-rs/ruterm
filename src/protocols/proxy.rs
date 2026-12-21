@@ -593,4 +593,76 @@ mod tests {
         stream.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"proxy-roundtrip");
     }
+
+    /// 真实 SOCKS5 代理端到端（需外部代理 + 目标 echo 服务，与串口真实测试同范式）。
+    /// 运行：`RUTERM_TEST_SOCKS5=127.0.0.1:11080 cargo test --bin ruterm real_socks5 -- --ignored`
+    /// 代理需支持用户名密码（脚本 docker/protocol-lab/proxy_server.py 用 ruuser/rupass）；
+    /// 目标默认 127.0.0.1:9000（protocol-lab 的 TCP echo），可用 RUTERM_TEST_ECHO 覆盖。
+    #[tokio::test]
+    #[ignore = "需要真实 SOCKS5 代理：设置 RUTERM_TEST_SOCKS5 后显式运行"]
+    async fn real_socks5_proxy_roundtrip() {
+        let Ok(addr) = std::env::var("RUTERM_TEST_SOCKS5") else {
+            return;
+        };
+        let (host, port) = split_addr(&addr).expect("RUTERM_TEST_SOCKS5 格式应为 host:port");
+        let mut proxy = cfg(ProxyKind::Socks5, &host, port);
+        proxy.username =
+            std::env::var("RUTERM_TEST_PROXY_USER").unwrap_or_else(|_| "ruuser".into());
+        proxy.password =
+            std::env::var("RUTERM_TEST_PROXY_PASS").unwrap_or_else(|_| "rupass".into());
+        let (target_host, target_port) = echo_target();
+        let mut stream = dial(
+            &target_host,
+            target_port,
+            Some(&proxy),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("经真实 SOCKS5 代理连接目标失败");
+        stream.write_all(b"ruterm-real-socks5").await.unwrap();
+        let mut echo = [0u8; 18];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ruterm-real-socks5");
+    }
+
+    /// 真实 HTTP CONNECT 代理端到端。
+    /// 运行：`RUTERM_TEST_HTTP_PROXY=127.0.0.1:11081 cargo test --bin ruterm real_http -- --ignored`
+    #[tokio::test]
+    #[ignore = "需要真实 HTTP CONNECT 代理：设置 RUTERM_TEST_HTTP_PROXY 后显式运行"]
+    async fn real_http_proxy_roundtrip() {
+        let Ok(addr) = std::env::var("RUTERM_TEST_HTTP_PROXY") else {
+            return;
+        };
+        let (host, port) = split_addr(&addr).expect("RUTERM_TEST_HTTP_PROXY 格式应为 host:port");
+        let mut proxy = cfg(ProxyKind::Http, &host, port);
+        proxy.username =
+            std::env::var("RUTERM_TEST_PROXY_USER").unwrap_or_else(|_| "ruuser".into());
+        proxy.password =
+            std::env::var("RUTERM_TEST_PROXY_PASS").unwrap_or_else(|_| "rupass".into());
+        let (target_host, target_port) = echo_target();
+        let mut stream = dial(
+            &target_host,
+            target_port,
+            Some(&proxy),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("经真实 HTTP CONNECT 代理连接目标失败");
+        stream.write_all(b"ruterm-real-http").await.unwrap();
+        let mut echo = [0u8; 16];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ruterm-real-http");
+    }
+
+    fn split_addr(addr: &str) -> Option<(String, u16)> {
+        let (host, port) = addr.rsplit_once(':')?;
+        Some((host.to_string(), port.parse().ok()?))
+    }
+
+    fn echo_target() -> (String, u16) {
+        match std::env::var("RUTERM_TEST_ECHO") {
+            Ok(addr) => split_addr(&addr).expect("RUTERM_TEST_ECHO 格式应为 host:port"),
+            Err(_) => ("127.0.0.1".into(), 9000),
+        }
+    }
 }

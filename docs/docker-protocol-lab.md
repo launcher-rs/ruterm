@@ -19,9 +19,12 @@
 | 原始 WS | `127.0.0.1:9001` | WS，对端类型「原始字节」或「自动识别」，路径留空（`/`） | 不回选子协议，Auto 会回落到 Raw |
 | ttyd | `127.0.0.1:7681` | WS，对端类型「ttyd」或「自动识别」，路径留空（`/ws`） | apt 安装的真实 ttyd 1.7.4，子协议 `tty` |
 | GoTTY | `127.0.0.1:7682` | WS，对端类型「GoTTY」或「自动识别」，路径留空（`/`） | 容器内 Python webtty 服务，子协议 `webtty` |
-| 串口桥 | `127.0.0.1:9002` | 需宿主机虚拟串口对桥接后再选 Serial | 容器内 socat PTY，见第 5 节 |
+| 串口桥 | `127.0.0.1:9002` | 需宿主机虚拟串口对桥接后再选 Serial | 容器内 socat PTY，见第 4.7 节 |
+| SOCKS5 代理 | `127.0.0.1:11080` | 设置→网络，类型 SOCKS5，账号 `ruuser` / `rupass` | 宿主机 Python 脚本，见第 4.8 节 |
+| HTTP 代理 | `127.0.0.1:11081` | 设置→网络，类型 HTTP CONNECT，账号 `ruuser` / `rupass` | 宿主机 Python 脚本，见第 4.8 节 |
 
-容器服务脚本在仓库 `docker/protocol-lab/`：`Dockerfile`、`start.sh`、`lab_server.py`。
+容器服务脚本在仓库 `docker/protocol-lab/`：`Dockerfile`、`start.sh`、`lab_server.py`；
+代理脚本 `proxy_server.py` 跑在**宿主机**（不进容器）。
 
 ---
 
@@ -33,6 +36,7 @@
   `host.docker.internal`。容器运行后 Services 不依赖外网。
 - 端口 2222 / 5901 / 7681 / 7682 / 9000 / 9001 / 9002 未被占用；如已占用，改
   `docker run -p` 的宿主机侧端口，并在 RuTerm 里填改后的端口。
+- 代理实验另需宿主机 11080 / 11081 空闲（跑 `proxy_server.py`）。
 
 ---
 
@@ -175,6 +179,34 @@ Docker 容器无法直接提供物理 COM 口，容器内 `socat TCP-LISTEN:9002
 更简单的真机闭环：USB-TTL（CH340 / CP2102）把 TX/RX 短接，RuTerm 填实际 COM 口，
 敲什么回什么。这一步不依赖 Docker，适合验证串口参数是否真的传给驱动；本机的
 `RUTERM_TEST_SERIAL_PORT=COM1` 冒烟测试走的就是这条路。
+
+### 4.8 出站代理（SOCKS5 / HTTP CONNECT）
+
+容器里没有代理服务器，代理脚本跑在宿主机，把隧道接到容器的 TCP echo（9000），
+用来验证 RuTerm「出站走代理」的完整链路。启动：
+
+```bash
+python docker/protocol-lab/proxy_server.py
+# 监听 127.0.0.1:11080（SOCKS5）、127.0.0.1:11081（HTTP CONNECT）
+# 两者都要求账号 ruuser / 密码 rupass
+```
+
+跑真实代理的端到端测试（默认目标 127.0.0.1:9000，可用 `RUTERM_TEST_ECHO` 覆盖）：
+
+```bash
+RUTERM_TEST_SOCKS5=127.0.0.1:11080 \
+  cargo test --bin ruterm real_socks5 -- --ignored
+RUTERM_TEST_HTTP_PROXY=127.0.0.1:11081 \
+  cargo test --bin ruterm real_http -- --ignored
+```
+
+两项通过说明 `proxy::dial()` 与真实代理服务端握手、认证、隧道转发都正常。GUI 验证：
+设置→网络里启用代理、选对应类型、填 `127.0.0.1` / 端口 / 账号密码并保存，再新建一条
+TCP 主机连 `127.0.0.1:9000`，敲字应原样回显；把代理关掉后同一主机应直连（都不走代理
+也能通，所以判断依据是抓代理脚本的日志或临时把 echo 端口改成只有代理侧可达的地址）。
+
+> 这两个测试标了 `#[ignore]`（和串口真实测试一样需外部服务），平时 `cargo test` 不跑；
+> 必须先起 `proxy_server.py` 再显式运行，否则会用环境变量缺失直接跳过。
 
 ---
 

@@ -54,3 +54,19 @@ IronRDP 的连接目标同时用于 TCP 连接、TLS SNI 与 CredSSP 的 SPN。�
 
 - **出站代理 + 端口转发**：`-L` / `-R` / `-D` 建立在已经连好的 SSH 会话之上，会话本身若经代理，转发自然跟着走。
 - **出站代理 + 跳板机**：只有第一跳（连最外层跳板机）经代理；后续跳在 SSH 通道内用 `direct-tcpip`，不重复走代理。
+
+## 验证
+
+`proxy::dial()` 有单元测试覆盖两种握手与错误路径，另有两项需外部服务的真实端到端测试
+（标 `#[ignore]`，与串口真实测试同范式）。用《用 Docker 部署全协议测试环境》里的
+`proxy_server.py` 起一个真实 SOCKS5 / HTTP CONNECT 代理后即可运行：
+
+```bash
+python docker/protocol-lab/proxy_server.py   # 11080=SOCKS5, 11081=HTTP CONNECT, 账号 ruuser/rupass
+
+RUTERM_TEST_SOCKS5=127.0.0.1:11080 cargo test --bin ruterm real_socks5 -- --ignored
+RUTERM_TEST_HTTP_PROXY=127.0.0.1:11081 cargo test --bin ruterm real_http -- --ignored
+```
+
+两项通过即证明与真实代理服务端的握手、认证、隧道转发正常；脚本把隧道接到协议实验室的
+TCP echo（9000），故也验证了字节经代理往返无误。详见 `docs/docker-protocol-lab.md` 第 4.8 节。
