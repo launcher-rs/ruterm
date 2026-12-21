@@ -11,6 +11,7 @@ use rgpui::{
 
 use crate::OpenSettings;
 use crate::remote::Metric;
+use crate::sessions::{ProxyChoice, ProxyConfig, ProxyKind, ProxyProfile};
 use crate::tr;
 
 use super::*;
@@ -30,10 +31,15 @@ pub(super) struct SettingsState {
     pub(super) info: Option<SharedString>,
     /// 搬迁进行中：输入框与保存按钮禁用，避免重复触发。
     pub(super) busy: bool,
+    /// 代理编辑态：None＝未在编辑，Some(0)＝新增代理，Some(id)＝编辑该代理档案。
+    pub(super) proxy_editing: Option<i64>,
+    /// 代理编辑表单当前选择的代理类型。
+    pub(super) proxy_kind: ProxyKind,
 }
 
-/// 「设置 → 网络」代理表单的四个输入框（集中持有，跟随 app 生命周期）。
+/// 「设置 → 网络」代理管理器的编辑表单输入框（集中持有，跟随 app 生命周期）。
 pub(super) struct NetworkInputs {
+    pub(super) name: Entity<InputState>,
     pub(super) host: Entity<InputState>,
     pub(super) port: Entity<InputState>,
     pub(super) user: Entity<InputState>,
@@ -131,6 +137,8 @@ impl RuTermApp {
             error: None,
             info: None,
             busy: false,
+            proxy_editing: None,
+            proxy_kind: ProxyKind::Socks5,
         });
         cx.notify();
     }
@@ -1032,72 +1040,137 @@ impl RuTermApp {
         .detach();
     }
 
-    /// 确保代理表单输入框存在，并从持久化偏好回填（库内值迟到后再次打开也会刷新）。
+    /// 确保代理编辑表单输入框存在；未在编辑时回填当前默认代理（没有则清空）。
     pub(super) fn sync_network_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.network_inputs.is_none() {
-            let placeholder_port = "1080";
             let inputs = NetworkInputs {
+                name: cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(tr!(cx, "代理名称（如：公司代理）"))
+                }),
                 host: cx.new(|cx| InputState::new(window, cx).placeholder(tr!(cx, "代理主机"))),
-                port: cx.new(|cx| InputState::new(window, cx).placeholder(placeholder_port)),
+                port: cx.new(|cx| InputState::new(window, cx).placeholder("1080")),
                 user: cx.new(|cx| InputState::new(window, cx).placeholder(tr!(cx, "可选"))),
                 password: cx.new(|cx| InputState::new(window, cx).placeholder(tr!(cx, "可选"))),
             };
             self.network_inputs = Some(inputs);
         }
-        let proxy = self.network_prefs.proxy.clone();
-        let host = proxy.host.clone();
-        let port = if proxy.port == 0 {
-            String::new()
-        } else {
-            proxy.port.to_string()
-        };
-        let user = proxy.username.clone();
-        let password = proxy.password.clone();
-        if let Some(inputs) = &self.network_inputs {
-            inputs.host.update(cx, |input, cx| {
-                if input.value().as_ref() != host.as_str() {
-                    input.set_value(host, window, cx);
-                }
-            });
-            inputs.port.update(cx, |input, cx| {
-                if input.value().as_ref() != port.as_str() {
-                    input.set_value(port, window, cx);
-                }
-            });
-            inputs.user.update(cx, |input, cx| {
-                if input.value().as_ref() != user.as_str() {
-                    input.set_value(user, window, cx);
-                }
-            });
-            inputs.password.update(cx, |input, cx| {
-                if input.value().as_ref() != password.as_str() {
-                    input.set_value(password, window, cx);
-                }
-            });
-        }
-    }
-
-    /// 全局代理开关。
-    pub(super) fn set_network_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.network_prefs.enabled == enabled {
+        // 正在编辑某个代理档案时不覆盖用户输入；否则按当前默认代理回填。
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|state| state.proxy_editing.is_some())
+        {
             return;
         }
-        self.network_prefs.enabled = enabled;
-        cx.notify();
-        self.persist_network_prefs(cx);
+        let profile = self.network_prefs.default_profile().cloned();
+        self.fill_proxy_inputs(profile.as_ref(), window, cx);
     }
 
-    /// 代理类型切换：同步把端口框预填为该类型的默认端口（仅在端口为空时）。
-    pub(super) fn set_proxy_kind(
+    /// 把一条代理档案（None 表示空白新建）填进编辑表单。
+    fn fill_proxy_inputs(
         &mut self,
-        kind: crate::sessions::ProxyKind,
+        profile: Option<&ProxyProfile>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.network_prefs.proxy.kind == kind {
+        let name = profile
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default();
+        let host = profile
+            .map(|profile| profile.host.clone())
+            .unwrap_or_default();
+        let port = profile
+            .map(|profile| {
+                if profile.port == 0 {
+                    String::new()
+                } else {
+                    profile.port.to_string()
+                }
+            })
+            .unwrap_or_default();
+        let user = profile
+            .map(|profile| profile.username.clone())
+            .unwrap_or_default();
+        let password = profile
+            .map(|profile| profile.password.clone())
+            .unwrap_or_default();
+        if let Some(inputs) = &self.network_inputs {
+            let fields = [
+                (&inputs.name, name),
+                (&inputs.host, host),
+                (&inputs.port, port),
+                (&inputs.user, user),
+                (&inputs.password, password),
+            ];
+            for (input, value) in fields {
+                input.update(cx, |state, cx| {
+                    if state.value().as_ref() != value.as_str() {
+                        state.set_value(value, window, cx);
+                    }
+                });
+            }
+        }
+    }
+
+    /// 开始新增代理档案：清空编辑表单并默认 SOCKS5。
+    pub(super) fn start_proxy_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.settings.as_mut() {
+            state.proxy_editing = Some(0);
+            state.proxy_kind = ProxyKind::Socks5;
+            state.error = None;
+        }
+        self.fill_proxy_inputs(None, window, cx);
+        if let Some(inputs) = &self.network_inputs {
+            inputs.name.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 开始编辑已有代理档案。
+    pub(super) fn start_proxy_edit(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.network_prefs.profile(id).cloned() else {
+            return;
+        };
+        if let Some(state) = self.settings.as_mut() {
+            state.proxy_editing = Some(id);
+            state.proxy_kind = profile.kind;
+            state.error = None;
+        }
+        self.fill_proxy_inputs(Some(&profile), window, cx);
+        if let Some(inputs) = &self.network_inputs {
+            inputs.name.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 退出代理编辑态（取消）。
+    pub(super) fn cancel_proxy_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.settings.as_mut() {
+            state.proxy_editing = None;
+            state.error = None;
+        }
+        cx.notify();
+    }
+
+    /// 代理编辑表单里切换类型：端口框为空时预填该类型的默认端口。
+    pub(super) fn set_proxy_edit_kind(
+        &mut self,
+        kind: ProxyKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.settings.as_mut() else {
+            return;
+        };
+        if state.proxy_kind == kind {
             return;
         }
-        self.network_prefs.proxy.kind = kind;
+        state.proxy_kind = kind;
         let default_port = kind.default_port().to_string();
         if let Some(inputs) = &self.network_inputs {
             inputs.port.update(cx, |input, cx| {
@@ -1107,43 +1180,160 @@ impl RuTermApp {
             });
         }
         cx.notify();
-        self.persist_network_prefs(cx);
     }
 
-    /// 保存代理表单：读四个输入框回偏好并落库。
-    pub(super) fn save_network_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 保存代理档案：新增或原位更新，写回网络偏好。
+    pub(super) fn save_proxy_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(inputs) = self.network_inputs.as_ref() else {
             return;
         };
-        let (host_input, port_input, user_input, password_input) = (
-            inputs.host.clone(),
-            inputs.port.clone(),
-            inputs.user.clone(),
-            inputs.password.clone(),
-        );
-        let host = host_input.read(cx).value().trim().to_string();
-        let port_text = port_input.read(cx).value().trim().to_string();
-        let user = user_input.read(cx).value().trim().to_string();
-        let password = password_input.read(cx).value().to_string();
-        let mut prefs = self.network_prefs.clone();
-        prefs.proxy.host = host;
-        prefs.proxy.port = port_text.parse().unwrap_or(0);
-        prefs.proxy.username = user;
-        prefs.proxy.password = password;
-        self.network_prefs = prefs;
-        // 回填规范化后的端口（非法输入归零显示为空）。
-        let normalized = if self.network_prefs.proxy.port == 0 {
-            String::new()
+        let kind = self
+            .settings
+            .as_ref()
+            .map(|state| state.proxy_kind)
+            .unwrap_or_default();
+        let editing = self.settings.as_ref().and_then(|state| state.proxy_editing);
+        let host = inputs.host.read(cx).value().trim().to_string();
+        let port_text = inputs.port.read(cx).value().trim().to_string();
+        let port = if port_text.is_empty() {
+            kind.default_port()
         } else {
-            self.network_prefs.proxy.port.to_string()
+            match port_text.parse::<u16>() {
+                Ok(port) if port != 0 => port,
+                _ => {
+                    if let Some(state) = self.settings.as_mut() {
+                        state.error = Some(tr!(
+                            cx,
+                            "端口「{port}」无效（应为 1-65535 的数字）",
+                            port = port_text
+                        ));
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
         };
-        port_input.update(cx, |input, cx| {
+        if host.is_empty() {
+            if let Some(state) = self.settings.as_mut() {
+                state.error = Some(tr!(cx, "请填写代理主机"));
+            }
+            cx.notify();
+            return;
+        }
+        let mut name = inputs.name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            name = format!("{} {host}:{port}", kind.label());
+        }
+        let username = inputs.user.read(cx).value().trim().to_string();
+        let password = inputs.password.read(cx).value().to_string();
+        let mut prefs = self.network_prefs.clone();
+        match editing {
+            Some(id) if id != 0 => {
+                if let Some(profile) = prefs.proxies.iter_mut().find(|p| p.id == id) {
+                    profile.name = name;
+                    profile.kind = kind;
+                    profile.host = host;
+                    profile.port = port;
+                    profile.username = username;
+                    profile.password = password;
+                }
+            }
+            _ => {
+                let id = prefs.next_id();
+                prefs.proxies.push(ProxyProfile {
+                    id,
+                    name,
+                    kind,
+                    host,
+                    port,
+                    username,
+                    password,
+                });
+            }
+        }
+        self.network_prefs = prefs;
+        if let Some(state) = self.settings.as_mut() {
+            state.proxy_editing = None;
+            state.error = None;
+        }
+        // 规范化端口显示（空端口按默认端口补全）。
+        let normalized = port.to_string();
+        inputs.port.update(cx, |input, cx| {
             if input.value().as_ref() != normalized.as_str() {
                 input.set_value(normalized, window, cx);
             }
         });
         cx.notify();
         self.persist_network_prefs(cx);
+    }
+
+    /// 删除代理档案：清掉默认选择，并把指向它的主机重置为「跟随默认」。
+    pub(super) fn delete_proxy_profile(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.network_prefs.remove_profile(id).is_none() {
+            return;
+        }
+        let affected: Vec<HostConfig> = self
+            .hosts
+            .iter()
+            .filter(|host| {
+                matches!(host.extras.proxy, Some(ProxyChoice::Profile(profile)) if profile == id)
+            })
+            .cloned()
+            .collect();
+        for mut host in affected {
+            if let Some(current) = self.hosts.iter_mut().find(|item| item.id == host.id) {
+                current.extras.proxy = None;
+                host = current.clone();
+            }
+            self.persist_host(&host, cx);
+            self.note_host_extras(&host, cx);
+        }
+        if let Some(state) = self.settings.as_mut()
+            && state.proxy_editing == Some(id)
+        {
+            state.proxy_editing = None;
+        }
+        cx.notify();
+        self.persist_network_prefs(cx);
+    }
+
+    /// 设置 / 取消默认代理（None＝默认直连）。
+    pub(super) fn set_default_proxy(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        let id = id.filter(|id| self.network_prefs.profile(*id).is_some());
+        if self.network_prefs.default_proxy == id {
+            return;
+        }
+        self.network_prefs.default_proxy = id;
+        cx.notify();
+        self.persist_network_prefs(cx);
+    }
+
+    /// 把旧版主机内联代理配置并入代理管理器（已存在相同配置则复用），返回档案 id。
+    pub(super) fn ensure_proxy_profile(
+        &mut self,
+        name_hint: &str,
+        config: &ProxyConfig,
+        cx: &mut Context<Self>,
+    ) -> i64 {
+        if let Some(existing) = self
+            .network_prefs
+            .proxies
+            .iter()
+            .find(|profile| profile.config() == *config)
+        {
+            return existing.id;
+        }
+        let id = self.network_prefs.next_id();
+        let name = if name_hint.trim().is_empty() {
+            tr!(cx, "自定义代理").to_string()
+        } else {
+            tr!(cx, "{name} 的代理", name = name_hint).to_string()
+        };
+        self.network_prefs
+            .proxies
+            .push(ProxyProfile::from_config(id, name, config));
+        self.persist_network_prefs(cx);
+        id
     }
 
     /// 全局网络偏好落库；加密库不可用时退回旧 settings.json。
@@ -1161,15 +1351,240 @@ impl RuTermApp {
         .detach();
     }
 
-    /// 「设置 → 网络」：出站代理开关 + 类型 + 地址表单 + 保存。
+    /// 「设置 → 网络」：默认代理选择 + 代理管理器（列表 / 新增 / 编辑 / 删除）。
     pub(super) fn render_network_prefs_tab(&self, pal: &Palette, cx: &Context<Self>) -> AnyElement {
-        use crate::sessions::ProxyKind;
         let entity = cx.entity();
         let prefs = self.network_prefs.clone();
-        let kind = prefs.proxy.kind;
-        let options: Vec<SharedString> = vec![tr!(cx, "SOCKS5"), tr!(cx, "HTTP CONNECT")];
-        let selected = if kind == ProxyKind::Socks5 { 0 } else { 1 };
+        let editing = self.settings.as_ref().and_then(|state| state.proxy_editing);
+        // 新增 / 编辑代理时整页切成编辑视图：表单不再压在列表底部被滚动区裁掉，
+        // 也不需要在窄内容区里滚着填。
+        if let Some(editing_id) = editing
+            && let Some(inputs) = self.network_inputs.as_ref()
+        {
+            let kind = self
+                .settings
+                .as_ref()
+                .map(|state| state.proxy_kind)
+                .unwrap_or_default();
+            return self.render_proxy_editor(editing_id, kind, inputs, pal, cx);
+        }
 
+        // 默认代理下拉：0 = 直连，其余为各代理档案。
+        let mut default_options: Vec<SharedString> = vec![tr!(cx, "不使用代理（直连）")];
+        let mut default_ids: Vec<Option<i64>> = vec![None];
+        for profile in &prefs.proxies {
+            default_options.push(tr!(
+                cx,
+                "{name}（{kind} {addr}）",
+                name = profile.display_name(),
+                kind = profile.kind.label(),
+                addr = profile.addr()
+            ));
+            default_ids.push(Some(profile.id));
+        }
+        let default_selected = default_ids
+            .iter()
+            .position(|id| *id == prefs.default_proxy)
+            .unwrap_or(0);
+        let default_entity = entity.clone();
+
+        let mut body = v_flex()
+            .id("settings-tab-network")
+            .gap_3()
+            .child(div().text_sm().text_color(pal.muted).child(tr!(
+                cx,
+                "集中管理出站代理（SOCKS5 / HTTP CONNECT）：每台主机可指定某个代理，或跟随这里的默认代理。"
+            )))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child(tr!(cx, "默认代理")))
+                    .child(
+                        Select::new(default_options)
+                            .id("network-default-proxy")
+                            .selected(Some(default_selected))
+                            .w_full()
+                            .on_change(move |index, _name, _window, cx| {
+                                let id = default_ids.get(index).copied().flatten();
+                                default_entity
+                                    .update(cx, |this, cx| this.set_default_proxy(id, cx));
+                            }),
+                    )
+                    .child(div().text_xs().text_color(pal.muted).child(tr!(
+                        cx,
+                        "主机代理方式选「跟随默认」时使用这个代理；没有默认代理则直连。"
+                    ))),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight(600.0))
+                            .child(tr!(cx, "代理列表")),
+                    )
+                    .child({
+                        let ent = entity.clone();
+                        Button::new("network-proxy-add")
+                            .label(tr!(cx, "新增代理"))
+                            .secondary()
+                            .outline()
+                            .compact()
+                            .on_click(move |_, window, cx| {
+                                ent.update(cx, |this, cx| this.start_proxy_new(window, cx));
+                            })
+                    }),
+            );
+
+        if prefs.proxies.is_empty() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(tr!(cx, "还没有代理，点击「新增代理」添加一个。")),
+            );
+        }
+
+        for profile in &prefs.proxies {
+            let id = profile.id;
+            let is_default = prefs.default_proxy == Some(id);
+            let used = self
+                .hosts
+                .iter()
+                .filter(|host| {
+                    matches!(
+                        host.extras.proxy,
+                        Some(ProxyChoice::Profile(profile_id)) if profile_id == id
+                    )
+                })
+                .count();
+            let used_note = if used > 0 {
+                tr!(cx, " · {n} 台主机使用", n = used).to_string()
+            } else {
+                String::new()
+            };
+            let ent_star = entity.clone();
+            let ent_edit = entity.clone();
+            let ent_del = entity.clone();
+            body = body.child(
+                h_flex()
+                    .id(SharedString::from(format!("network-proxy-{id}")))
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(if is_default { pal.accent } else { pal.border })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight(500.0))
+                                            .child(profile.display_name()),
+                                    )
+                                    .when(is_default, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .px_1()
+                                                .rounded(px(3.0))
+                                                .bg(pal.accent)
+                                                .text_color(cx.theme().primary_foreground)
+                                                .child(tr!(cx, "默认")),
+                                        )
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(pal.muted).child(tr!(
+                                cx,
+                                "{kind} · {addr}{used}",
+                                kind = profile.kind.label(),
+                                addr = profile.addr(),
+                                used = used_note
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .when(!is_default, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "network-proxy-default-{id}"
+                                    )))
+                                    .label(tr!(cx, "设为默认"))
+                                    .ghost()
+                                    .compact()
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            ent_star.update(cx, |this, cx| {
+                                                this.set_default_proxy(Some(id), cx)
+                                            });
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("network-proxy-edit-{id}")))
+                                    .label(tr!(cx, "编辑"))
+                                    .ghost()
+                                    .compact()
+                                    .on_click(move |_, window, cx| {
+                                        ent_edit.update(cx, |this, cx| {
+                                            this.start_proxy_edit(id, window, cx)
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "network-proxy-delete-{id}"
+                                )))
+                                .label(tr!(cx, "删除"))
+                                .danger()
+                                .outline()
+                                .compact()
+                                .on_click(move |_, _, cx| {
+                                    ent_del
+                                        .update(cx, |this, cx| this.delete_proxy_profile(id, cx));
+                                }),
+                            ),
+                    ),
+            );
+        }
+
+        body.child(
+            div().text_xs().text_color(pal.muted).child(tr!(
+                cx,
+                "SOCKS5 支持用户名密码认证；HTTP 代理使用 Basic 认证。主机可在编辑表单的「代理」分栏选择具体代理或强制直连。"
+            )),
+        )
+        .into_any_element()
+    }
+
+    /// 代理新增 / 编辑视图：整页替换网络分页（默认代理与列表暂时隐藏），
+    /// 字段一屏放下，不用在设定高度的滚动区里滚着填。
+    fn render_proxy_editor(
+        &self,
+        editing_id: i64,
+        kind: ProxyKind,
+        inputs: &NetworkInputs,
+        pal: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
         let field = |label: SharedString, input: &Entity<InputState>| {
             h_flex()
                 .gap_2()
@@ -1177,78 +1592,109 @@ impl RuTermApp {
                 .child(
                     div()
                         .w(px(72.0))
+                        .flex_shrink_0()
                         .text_sm()
                         .text_color(pal.muted)
                         .child(label),
                 )
                 .child(styled_input(Input::new(input), pal).flex_1())
         };
+        let kind_options: Vec<SharedString> = vec![tr!(cx, "SOCKS5"), tr!(cx, "HTTP CONNECT")];
+        let kind_selected = if kind == ProxyKind::Socks5 { 0 } else { 1 };
+        let kind_entity = entity.clone();
+        let save_entity = entity.clone();
+        let cancel_entity = entity.clone();
+        let error = self.settings.as_ref().and_then(|state| state.error.clone());
 
-        let inputs = self.network_inputs.as_ref();
-        let mut body = v_flex()
+        v_flex()
+            .id("settings-tab-network")
             .gap_3()
-            .child(div().text_sm().text_color(pal.muted).child(tr!(
-                cx,
-                "让 RuTerm 的连接先经代理再连目标，用于只有经代理才能到达的主机。"
-            )))
-            .child({
-                let ent = entity.clone();
-                Checkbox::new("network-enabled")
-                    .label(tr!(cx, "启用全局出站代理"))
-                    .checked(prefs.enabled)
-                    .on_change(move |value, _window, cx| {
-                        ent.update(cx, |this, cx| this.set_network_enabled(value, cx));
-                    })
-            });
-
-        if let Some(inputs) = inputs {
-            body = body
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .w(px(72.0))
-                                .text_sm()
-                                .text_color(pal.muted)
-                                .child(tr!(cx, "类型")),
-                        )
-                        .child({
-                            let ent = entity.clone();
-                            Select::new(options)
-                                .id("network-proxy-kind")
-                                .selected(Some(selected))
-                                .w(px(200.0))
-                                .on_change(move |index, _name, window, cx| {
-                                    let kind = if index == 0 {
-                                        ProxyKind::Socks5
-                                    } else {
-                                        ProxyKind::Http
-                                    };
-                                    ent.update(cx, |this, cx| this.set_proxy_kind(kind, window, cx));
-                                })
-                        }),
-                )
-                .child(field(tr!(cx, "主机"), &inputs.host))
-                .child(field(tr!(cx, "端口"), &inputs.port))
-                .child(field(tr!(cx, "用户名"), &inputs.user))
-                .child(field(tr!(cx, "密码"), &inputs.password))
-                .child(
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_base().font_weight(FontWeight(600.0)).child(
+                        if editing_id == 0 {
+                            tr!(cx, "新增代理")
+                        } else {
+                            tr!(cx, "编辑代理")
+                        },
+                    ))
+                    .child(div().text_xs().text_color(pal.muted).child(tr!(
+                        cx,
+                        "保存后可在主机表单的「代理」分栏选用，或设为默认代理"
+                    ))),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(field(tr!(cx, "名称"), &inputs.name))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(72.0))
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .text_color(pal.muted)
+                                    .child(tr!(cx, "类型")),
+                            )
+                            .child(
+                                Select::new(kind_options)
+                                    .id("network-proxy-kind")
+                                    .selected(Some(kind_selected))
+                                    .w(px(200.0))
+                                    .on_change(move |index, _name, window, cx| {
+                                        let kind = if index == 0 {
+                                            ProxyKind::Socks5
+                                        } else {
+                                            ProxyKind::Http
+                                        };
+                                        kind_entity.update(cx, |this, cx| {
+                                            this.set_proxy_edit_kind(kind, window, cx)
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(field(tr!(cx, "主机"), &inputs.host))
+                    .child(field(tr!(cx, "端口"), &inputs.port))
+                    .child(field(tr!(cx, "用户名"), &inputs.user))
+                    .child(field(tr!(cx, "密码"), &inputs.password)),
+            )
+            .when(error.is_some(), |this| {
+                this.child(
                     div()
                         .text_xs()
-                        .text_color(pal.muted)
-                        .child(tr!(cx, "SOCKS5 支持用户名密码认证；HTTP 代理使用 Basic 认证。主机级可在主机表单里覆盖或强制直连。")),
+                        .text_color(pal.danger)
+                        .child(error.unwrap_or_default()),
                 )
-                .child({
-                    let ent = entity.clone();
-                    Button::new("network-save")
-                        .label(tr!(cx, "保存代理设置"))
-                        .on_click(move |_event, window, cx| {
-                            ent.update(cx, |this, cx| this.save_network_prefs(window, cx));
-                        })
-                });
-        }
-        body.into_any_element()
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("network-proxy-cancel")
+                            .label(tr!(cx, "取消"))
+                            .secondary()
+                            .outline()
+                            .compact()
+                            .on_click(move |_, _, cx| {
+                                cancel_entity.update(cx, |this, cx| this.cancel_proxy_edit(cx));
+                            }),
+                    )
+                    .child(
+                        Button::new("network-proxy-save")
+                            .label(tr!(cx, "保存代理"))
+                            .compact()
+                            .on_click(move |_, window, cx| {
+                                save_entity
+                                    .update(cx, |this, cx| this.save_proxy_profile(window, cx));
+                            }),
+                    ),
+            )
+            .into_any_element()
     }
 }

@@ -11,8 +11,8 @@ use rgpui::{
 
 use crate::NewHost;
 use crate::sessions::{
-    AuthMethod, HostConfig, HostExtras, ProtocolKind, ProxyChoice, ProxyConfig, ProxyKind,
-    SerialFlow, SerialParams, SerialParity, WsMode, WsParams,
+    AuthMethod, HostConfig, HostExtras, ProtocolKind, ProxyChoice, SerialFlow, SerialParams,
+    SerialParity, WsMode, WsParams,
 };
 use crate::tr;
 
@@ -68,7 +68,9 @@ impl FormSection {
     fn for_protocol(protocol: ProtocolKind) -> Vec<FormSection> {
         let mut sections = vec![FormSection::Session];
         match protocol {
-            ProtocolKind::Ssh => sections.extend([FormSection::Auth, FormSection::Terminal]),
+            ProtocolKind::Ssh => {
+                sections.extend([FormSection::Auth, FormSection::Terminal, FormSection::Proxy])
+            }
             ProtocolKind::Serial => sections.push(FormSection::Serial),
             ProtocolKind::Ws => sections.extend([FormSection::Ws, FormSection::Proxy]),
             ProtocolKind::Telnet | ProtocolKind::Tcp | ProtocolKind::Rdp | ProtocolKind::Vnc => {
@@ -149,19 +151,16 @@ pub(super) struct NewHostForm {
     pub(super) serial_ports: Vec<String>,
     /// SSH 是否请求 X11 转发（仅 Ssh 协议有效）。
     pub(super) x11_forward: bool,
-    /// 代理选择（继承全局 / 强制直连 / 自定义）。
+    /// 代理选择（跟随默认 / 强制直连 / 指定某个代理档案）。
     pub(super) proxy_choice: ProxyChoice,
-    /// 自定义代理参数（proxy_choice == Custom 时有效）。
-    pub(super) proxy_kind: ProxyKind,
-    pub(super) proxy_host: Entity<InputState>,
-    pub(super) proxy_port: Entity<InputState>,
-    pub(super) proxy_user: Entity<InputState>,
-    pub(super) proxy_password: Entity<InputState>,
     /// Some(id)＝编辑既有主机（保存时按该 id 原位替换）。
     /// 用 id 而非下标：表单开着时列表可能被后台整表替换，下标会指向别的行。
     pub(super) editing: Option<i64>,
+    /// 当前编辑的机器名下全部端点 id（含正在编辑的那个）。
+    /// 多协议机器打开编辑时，协议标签据此把已配置协议都标成选中态，并可点击切换端点。
+    pub(super) machine_members: Vec<i64>,
     /// 保存后端点归属的机器 id；编辑沿用原值，"为机器添加协议"沿用该机器。
-    /// 0＝新建机器，迁移阶段按地址归并。
+    /// 0＝新建机器，迁移阶段按地址分配。
     pub(super) machine_id: i64,
 }
 
@@ -218,51 +217,6 @@ impl RuTermApp {
         );
     }
 
-    /// 为一台已有机器新增协议连接：地址 / 展示名 / 登录用户 / 分组沿用代表端点，
-    /// 协议换成用户选的那个（如 Ubuntu 上再加一条 RDP）。保存后因地址相同，
-    /// 会自动并回同一台机器行。
-    pub(super) fn open_form_for_machine(
-        &mut self,
-        sample_host_id: i64,
-        protocol: ProtocolKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(source) = self
-            .hosts
-            .iter()
-            .find(|host| host.id == sample_host_id)
-            .cloned()
-        else {
-            return;
-        };
-        let group = self
-            .sidebar
-            .group_of(source.id)
-            .map(|name| SharedString::from(name.to_string()));
-        // 串口设备路径不能当成远程地址复用；其它协议直接沿用同一台机器的地址。
-        let host = if source.protocol == ProtocolKind::Serial {
-            String::new()
-        } else {
-            source.host.clone()
-        };
-        let owned_machine_id = source.machine_id;
-        self.open_form_with(
-            None,
-            Some(FormSeed {
-                protocol,
-                host,
-                port: None,
-                name: Some(source.name),
-                user: Some(source.user),
-                machine_id: owned_machine_id,
-            }),
-            group,
-            window,
-            cx,
-        );
-    }
-
     fn open_form_with(
         &mut self,
         edit_id: Option<i64>,
@@ -304,10 +258,34 @@ impl RuTermApp {
         let saved_serial = saved_extras.serial.unwrap_or_default();
         let saved_ws = saved_extras.ws.unwrap_or_default();
         let saved_ssh = saved_extras.ssh.unwrap_or_default();
-        let saved_proxy = saved_extras.proxy.unwrap_or(ProxyChoice::Inherit);
-        let proxy_custom = match &saved_proxy {
-            ProxyChoice::Custom(cfg) => cfg.clone(),
-            _ => ProxyConfig::default(),
+        let mut saved_proxy = saved_extras.proxy.unwrap_or(ProxyChoice::Inherit);
+        // 旧版主机内联自定义代理：并入代理管理器，表单改用具名档案选择。
+        if let ProxyChoice::Custom(config) = &saved_proxy {
+            let name_hint = existing
+                .as_ref()
+                .map(|host| {
+                    if host.name.trim().is_empty() {
+                        host.host.clone()
+                    } else {
+                        host.name.clone()
+                    }
+                })
+                .unwrap_or_default();
+            let id = self.ensure_proxy_profile(&name_hint, config, cx);
+            saved_proxy = ProxyChoice::Profile(id);
+        }
+        // 指向已删除代理档案的旧值回退为跟随默认，避免保存后仍引用不存在的档案。
+        if matches!(saved_proxy, ProxyChoice::Profile(id) if self.network_prefs.profile(id).is_none())
+        {
+            saved_proxy = ProxyChoice::Inherit;
+        }
+        // 机器名下全部端点：编辑既有端点按当前归属查；"为机器添加协议"按 seed 的
+        // machine_id 查（新端点尚未入库，也要把机器已有协议高亮出来）。
+        let machine_members: Vec<i64> = match (&existing, seed.as_ref().map(|seed| seed.machine_id))
+        {
+            (Some(host), _) => self.machine_member_ids(host.id),
+            (None, Some(machine_id)) if machine_id != 0 => self.machines.members_of(machine_id),
+            _ => Vec::new(),
         };
         let form = NewHostForm {
             protocol,
@@ -414,28 +392,8 @@ impl RuTermApp {
             serial_ports: crate::protocols::serial::available_ports(),
             x11_forward: saved_ssh.x11_forward,
             proxy_choice: saved_proxy,
-            proxy_kind: proxy_custom.kind,
-            proxy_host: {
-                let value = proxy_custom.host.clone();
-                cx.new(|cx| InputState::new(window, cx).default_value(value))
-            },
-            proxy_port: {
-                let value = if proxy_custom.port == 0 {
-                    String::new()
-                } else {
-                    proxy_custom.port.to_string()
-                };
-                cx.new(|cx| InputState::new(window, cx).default_value(value))
-            },
-            proxy_user: {
-                let value = proxy_custom.username.clone();
-                cx.new(|cx| InputState::new(window, cx).default_value(value))
-            },
-            proxy_password: {
-                let value = proxy_custom.password.clone();
-                cx.new(|cx| InputState::new(window, cx).default_value(value))
-            },
             editing: edit_id,
+            machine_members,
             machine_id: existing
                 .as_ref()
                 .map(|host| host.machine_id)
@@ -470,6 +428,8 @@ impl RuTermApp {
         };
         let editing = form.editing;
         let protocol = form.protocol;
+        // 在既有机器上新增协议端点（编辑中点未配置协议 tab 进入，尚未入库）。
+        let adding_to_machine = editing.is_none() && form.machine_id != 0;
         // 只有 SSH 使用认证材料：Telnet / 桌面协议一律归零，
         // 避免把旧 SSH 主机的私钥配置带到别的会话里。
         let auth = if protocol == ProtocolKind::Ssh {
@@ -535,20 +495,16 @@ impl RuTermApp {
             proxy: if protocol == ProtocolKind::Serial {
                 None
             } else {
-                match form.proxy_choice {
-                    // 继承全局无需写库（缺字段即继承），避免留空记录。
+                match &form.proxy_choice {
+                    // 跟随默认无需写库（缺字段即跟随），避免留空记录。
                     ProxyChoice::Inherit => None,
                     ProxyChoice::Direct => Some(ProxyChoice::Direct),
-                    ProxyChoice::Custom(_) => {
-                        let proxy = ProxyConfig {
-                            kind: form.proxy_kind,
-                            host: form.proxy_host.read(cx).value().trim().to_string(),
-                            port: form.proxy_port.read(cx).value().trim().parse().unwrap_or(0),
-                            username: form.proxy_user.read(cx).value().trim().to_string(),
-                            password: form.proxy_password.read(cx).value().to_string(),
-                        };
-                        Some(ProxyChoice::Custom(proxy))
+                    ProxyChoice::Profile(id) if self.network_prefs.profile(*id).is_some() => {
+                        Some(ProxyChoice::Profile(*id))
                     }
+                    // 指向已删除档案的引用不再写库，回退为跟随默认。
+                    ProxyChoice::Profile(_) => None,
+                    ProxyChoice::Custom(cfg) => Some(ProxyChoice::Custom(cfg.clone())),
                 }
             },
         };
@@ -685,13 +641,24 @@ impl RuTermApp {
         let key_note = self.store_form_key(&host, key_data, false, cx);
         self.apply_form_group(&host, group, cx);
         self.new_host = None;
-        self.status = tr!(
-            cx,
-            "已保存主机 {label}{notes}{group_note}",
-            label = label,
-            notes = join_notes(Some(join_notes(note, password_note)), key_note),
-            group_note = group_note,
-        );
+        self.status = if adding_to_machine {
+            tr!(
+                cx,
+                "已为机器添加 {protocol} 连接 {label}{notes}{group_note}",
+                protocol = protocol.label(),
+                label = label,
+                notes = join_notes(Some(join_notes(note, password_note)), key_note),
+                group_note = group_note,
+            )
+        } else {
+            tr!(
+                cx,
+                "已保存主机 {label}{notes}{group_note}",
+                label = label,
+                notes = join_notes(Some(join_notes(note, password_note)), key_note),
+                group_note = group_note,
+            )
+        };
         cx.notify();
     }
 
@@ -960,16 +927,19 @@ impl RuTermApp {
             FormSection::Session
         };
         let editing = form.editing.is_some();
+        // 在既有机器上新增协议端点：保存后并入同一台机器，不覆盖原端点。
+        let adding_to_machine =
+            !editing && form.machine_id != 0 && !form.machine_members.is_empty();
         let viewport = window.viewport_size();
         // 顶部留白固定、高度随分栏内容伸缩：切换协议 / 分栏时标签栏与导航不上下跳动，
         // 只从底部伸缩（WindTerm 新建会话窗口同样是左上锚定的固定外框）。
         let max_height = (viewport.height - px(112.0)).max(px(320.0));
-        // 头部（标题 + 协议标签页）与底部按钮固定，中间字段区按分栏内容估算高度并滚动。
+        // 头部（标题 + 协议标签页）与底部按钮固定，中间字段区也固定高度：
+        // 切换协议 / 分栏时弹窗尺寸完全不跳，字段多出部分由右侧内容区滚动。
         let chrome_height = px(188.0);
         let body_max = (max_height - chrome_height).max(px(150.0));
-        let body_height = px(estimated_section_height(protocol, form.auth, section))
-            .min(body_max)
-            .max(px(150.0));
+        const FORM_BODY_HEIGHT: f32 = 540.0;
+        let body_height = px(FORM_BODY_HEIGHT).min(body_max);
         let dialog_width = px(760.0).min((viewport.width - px(40.0)).max(px(460.0)));
         v_flex()
             .id("form-backdrop")
@@ -1018,6 +988,8 @@ impl RuTermApp {
                                             .font_weight(rgpui::FontWeight(600.0))
                                             .child(if editing {
                                                 tr!(cx, "编辑主机")
+                                            } else if adding_to_machine {
+                                                tr!(cx, "添加协议连接")
                                             } else {
                                                 tr!(cx, "新建主机")
                                             }),
@@ -1025,6 +997,12 @@ impl RuTermApp {
                                     .child(div().text_xs().text_color(pal.muted).child(
                                         if editing {
                                             tr!(cx, "修改连接参数，保存后立即生效")
+                                        } else if adding_to_machine {
+                                            tr!(
+                                                cx,
+                                                "为这台机器添加 {protocol} 连接，保存后并入同一台机器",
+                                                protocol = protocol.label()
+                                            )
                                         } else {
                                             tr!(cx, "配置连接信息，保存后出现在主机列表")
                                         },
@@ -1068,10 +1046,46 @@ impl RuTermApp {
                             .border_t_1()
                             .border_color(pal.border)
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(pal.muted)
-                                    .child(tr!(cx, "凭据不会明文写入磁盘")),
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(editing && form.machine_members.len() > 1, |this| {
+                                        let edit_id = form.editing.unwrap_or_default();
+                                        // 破坏性操作放页脚左侧、远离取消/保存，用轻量危险文字按钮，
+                                        // 不再和主操作挤在一起抢视觉。
+                                        this.child(
+                                            h_flex()
+                                                .id("delete-endpoint")
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .text_sm()
+                                                .text_color(pal.danger)
+                                                .hover(|style| style.bg(pal.card_hover))
+                                                .child(
+                                                    Icon::new(IconName::Delete)
+                                                        .small()
+                                                        .text_color(pal.danger),
+                                                )
+                                                .child(tr!(cx, "删除此协议连接"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.ask_delete_endpoint(edit_id, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_ellipsis()
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(tr!(cx, "凭据不会明文写入磁盘")),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -1105,6 +1119,8 @@ impl RuTermApp {
     }
 
     /// 顶部协议标签页：全部协议并排，带图标与选中态（WindTerm「新建会话」同款导航）。
+    /// 多协议机器编辑时，机器已配置的其它协议也显示为选中态（描边 + 强调色 + 圆点），
+    /// 当前正在编辑的那个用实心强调色区分。
     fn render_protocol_tabs(
         &self,
         cx: &Context<Self>,
@@ -1120,6 +1136,26 @@ impl RuTermApp {
             ProtocolKind::Rdp,
             ProtocolKind::Vnc,
         ];
+        // 同一台机器上其它端点已有的协议（不含当前编辑端点）。
+        let configured: Vec<ProtocolKind> = form
+            .machine_members
+            .iter()
+            .filter(|id| Some(**id) != form.editing)
+            .filter_map(|id| self.hosts.iter().find(|host| host.id == *id))
+            .map(|host| host.protocol)
+            .collect();
+        // 编辑既有端点时给一句操作提示：已配置的协议可点击切换，未配置的可点击新增。
+        let tab_hint: Option<SharedString> = if form.editing.is_some() {
+            Some(if form.machine_members.len() > 1 {
+                tr!(cx, "点其它协议：已配置则切换，未配置则新增")
+            } else {
+                tr!(cx, "点其它协议可为这台机器新增连接")
+            })
+        } else if form.machine_id != 0 && !form.machine_members.is_empty() {
+            Some(tr!(cx, "正在为这台机器新增协议连接"))
+        } else {
+            None
+        };
         h_flex()
             .id("host-form-tabs")
             .w_full()
@@ -1131,6 +1167,7 @@ impl RuTermApp {
             .border_color(pal.border)
             .children(OPTIONS.into_iter().map(|option| {
                 let selected = form.protocol == option;
+                let configured_here = !selected && configured.contains(&option);
                 h_flex()
                     .id(SharedString::from(format!("protocol-{}", option.label())))
                     .px_3()
@@ -1140,47 +1177,113 @@ impl RuTermApp {
                     .rounded(px(5.0))
                     .cursor_pointer()
                     .text_sm()
+                    .border_1()
+                    .border_color(if configured_here {
+                        pal.accent
+                    } else {
+                        rgpui::Hsla::transparent_black()
+                    })
                     .bg(if selected { pal.accent } else { pal.segment_bg })
                     .text_color(if selected {
                         cx.theme().primary_foreground
+                    } else if configured_here {
+                        pal.accent
                     } else {
                         pal.text
                     })
                     .when(selected, |this| this.font_weight(FontWeight::BOLD))
+                    .when(configured_here, |this| this.font_weight(FontWeight(600.0)))
                     .child(
                         Icon::new(protocol_icon(option))
                             .small()
                             .text_color(if selected {
                                 cx.theme().primary_foreground
+                            } else if configured_here {
+                                pal.accent
                             } else {
                                 pal.muted
                             }),
                     )
                     .child(option.label())
+                    .when(configured_here, |this| {
+                        this.child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(pal.accent))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_form_protocol(option, window, cx);
                     }))
             }))
+            .when_some(tab_hint, |this, hint| {
+                this.child(
+                    div()
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child(hint),
+                )
+            })
             .into_any_element()
     }
 
-    /// 切换协议：端口仍是旧协议默认值时同步换成新协议默认端口；
+    /// 切换协议：按新协议重置连接参数（端口默认值、专属字段等），
     /// 当前分栏不属于新协议时回到「会话」页。
+    /// 多协议机器编辑时：点到机器已有的其它协议 → 载入并编辑那个端点；
+    /// 点到未配置协议 → 为这台机器新增一个该协议的端点（不覆盖当前端点）。
     fn switch_form_protocol(
         &mut self,
         option: ProtocolKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 先找机器上是否已有该协议的其它端点（凭 id 查找，避免持有 self 的可变借用）。
+        let target_endpoint = {
+            let Some(form) = self.new_host.as_ref() else {
+                return;
+            };
+            if form.protocol == option {
+                return;
+            }
+            form.machine_members
+                .iter()
+                .filter(|id| Some(**id) != form.editing)
+                .find_map(|id| {
+                    self.hosts
+                        .iter()
+                        .find(|host| host.id == *id && host.protocol == option)
+                        .cloned()
+                })
+        };
+        if let Some(mut host) = target_endpoint {
+            // 旧版内联代理：并入代理管理器后再载入表单。
+            if let ProxyChoice::Custom(config) =
+                host.extras.proxy.clone().unwrap_or(ProxyChoice::Inherit)
+            {
+                let name_hint = if host.name.trim().is_empty() {
+                    host.host.clone()
+                } else {
+                    host.name.clone()
+                };
+                let id = self.ensure_proxy_profile(&name_hint, &config, cx);
+                host.extras.proxy = Some(ProxyChoice::Profile(id));
+            }
+            if let Some(form) = self.new_host.as_mut() {
+                load_host_into_form(form, &host, window, cx);
+                cx.notify();
+            }
+            return;
+        }
         let Some(form) = self.new_host.as_mut() else {
             return;
         };
         if form.protocol == option {
             return;
         }
-        let previous = form.protocol.default_port().to_string();
-        let next_port = option.default_port();
-        let port_now = form.port.read(cx).value().trim().to_string();
+        // 编辑既有端点时点到未配置协议：为这台机器新增端点（保存时并入同一台机器），
+        // 不覆盖正在编辑的既有端点——单端点机器同样走新增，协议转换通过删除后重建完成。
+        if form.editing.is_some() {
+            form.editing = None;
+        }
+        let previous = form.protocol;
         let host_placeholder = if option == ProtocolKind::Serial {
             tr!(cx, "设备路径（COM3 / /dev/ttyUSB0）")
         } else {
@@ -1191,16 +1294,66 @@ impl RuTermApp {
         form.host.update(cx, |state, cx| {
             state.set_placeholder(host_placeholder, window, cx);
         });
-        if option == ProtocolKind::Serial {
-            // 串口没有端口概念：清掉旧值，之后切到有默认端口的协议才能正确落到默认端口。
-            form.port.update(cx, |state, cx| {
+        // 端口按新协议重置为默认值（裸 TCP / 串口没有默认端口，留空）：
+        // 旧协议的自定义端口（如 SSH 的 2222）不能原样带到 RDP / VNC 上。
+        let next_port = match option.default_port() {
+            0 => String::new(),
+            port => port.to_string(),
+        };
+        form.port.update(cx, |state, cx| {
+            state.set_value(next_port, window, cx);
+        });
+        // 串口填的是本机设备路径、其余协议填网络地址：跨串口边界时清空，
+        // 避免把 "COM3" 当主机地址，或把 "localhost" 当设备路径。
+        if previous == ProtocolKind::Serial || option == ProtocolKind::Serial {
+            form.host.update(cx, |state, cx| {
                 state.set_value(String::new(), window, cx);
             });
-        } else if next_port != 0 && (port_now == previous || port_now.is_empty() || port_now == "0")
-        {
-            // 端口仍是旧协议默认值（或空）时才联动；用户手填的端口保留。
-            form.port.update(cx, |state, cx| {
-                state.set_value(next_port.to_string(), window, cx);
+        }
+        // 用户名只有 SSH / RDP 界面在用：切到不显示用户名的协议时清空，避免旧值被静默保存。
+        if !matches!(option, ProtocolKind::Ssh | ProtocolKind::Rdp) {
+            form.user.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        // 桌面密码是本次针对原协议输入的临时值，切协议一律清空，不跨协议沿用。
+        form.password.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
+        if !matches!(option, ProtocolKind::Rdp | ProtocolKind::Vnc) {
+            form.save_secret = false;
+        }
+        // 离开 SSH：认证材料、跳板机、X11 转发都是 SSH 专属，恢复默认，
+        // 避免残留到其它协议或切回 SSH 时冒出来冒充"上次配置"。
+        if previous == ProtocolKind::Ssh && option != ProtocolKind::Ssh {
+            form.auth = AuthMethod::Agent;
+            form.key_inline = false;
+            form.key_data = None;
+            form.key_label = None;
+            form.jump = None;
+            form.x11_forward = false;
+            form.key_path.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+            form.passphrase.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        // 离开串口：串口参数恢复默认（115200 8-N-1 无流控）。
+        if previous == ProtocolKind::Serial && option != ProtocolKind::Serial {
+            let defaults = SerialParams::default();
+            form.baud = defaults.baud;
+            form.data_bits = defaults.data_bits;
+            form.parity = defaults.parity;
+            form.stop_bits = defaults.stop_bits;
+            form.flow = defaults.flow;
+        }
+        // 离开 WebSocket：路径 / TLS / 对端类型恢复默认。
+        if previous == ProtocolKind::Ws && option != ProtocolKind::Ws {
+            form.ws_mode = WsMode::Auto;
+            form.ws_tls = false;
+            form.ws_path.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
             });
         }
         if !FormSection::for_protocol(option).contains(&form.section) {
@@ -1220,8 +1373,11 @@ impl RuTermApp {
     ) -> AnyElement {
         v_flex()
             .id("host-form-nav")
-            .w(px(168.0))
+            .w(px(148.0))
+            .h_full()
             .flex_shrink_0()
+            // 父级 h_flex 默认 items_center：不撑满高度时导航会被垂直居中，需显式撑满并顶部对齐。
+            .justify_start()
             .bg(pal.sidebar_bg)
             .border_r_1()
             .border_color(pal.border)
@@ -1237,22 +1393,36 @@ impl RuTermApp {
                     )))
                     .w_full()
                     .px_2()
-                    .py_2()
-                    .gap_2()
+                    .py_1p5()
+                    .gap_1p5()
                     .items_center()
                     .rounded(px(5.0))
                     .cursor_pointer()
+                    // 左侧强调条常驻占位：仅切颜色，选中/未选中内容不会横向抖动。
+                    .border_l_2()
+                    .border_color(if is_active {
+                        pal.accent
+                    } else {
+                        rgpui::Hsla::transparent_black()
+                    })
                     .when(is_active, |this| this.bg(pal.segment_bg))
                     .text_color(if is_active { pal.text } else { pal.muted })
                     .when(is_active, |this| this.font_weight(FontWeight(600.0)))
                     .child(
                         Icon::new(section.icon(form.protocol))
-                            .xsmall()
+                            .small()
                             .text_color(if is_active { pal.accent } else { pal.muted }),
                     )
-                    .child(div().flex_1().text_sm().child(section_label(cx, section)))
+                    .child(div().text_sm().child(section_label(cx, section)))
                     .when(customized, |this| {
-                        this.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(pal.accent))
+                        this.child(
+                            div()
+                                .ml_auto()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(pal.accent),
+                        )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(form) = this.new_host.as_mut() {
@@ -1504,6 +1674,27 @@ impl RuTermApp {
                             }))
                     }))),
             );
+        // 密码认证不在这里填写：说明密码的输入与保存时机，避免用户以为漏了输入框。
+        if selected == AuthMethod::Password {
+            return column
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(pal.muted)
+                                .child(tr!(cx, "密码在连接时输入")),
+                        )
+                        .child(
+                            div().text_xs().text_color(pal.muted).child(tr!(
+                                cx,
+                                "点击主机连接后会弹出密码框，可勾选「保存密码」加密存入本地凭据库，之后自动使用；服务器拒绝已保存密码时会自动清除并重新提示。需要主动清除时，可在主机右键菜单选择「重设 SSH 凭据」。"
+                            )),
+                        ),
+                )
+                .into_any_element();
+        }
         if selected != AuthMethod::IdentityFile {
             return column.into_any_element();
         }
@@ -1826,30 +2017,34 @@ impl RuTermApp {
             .into_any_element()
     }
 
-    /// 代理分栏：选择继承全局 / 强制直连 / 自定义，自定义时填类型与地址。
+    /// 代理分栏：跟随默认 / 强制直连 / 指定某个代理档案，并预览连接路径。
     fn render_proxy_section(
         &self,
         cx: &Context<Self>,
         form: &NewHostForm,
         pal: &Palette,
     ) -> AnyElement {
-        // 顺序与下面的 pick 闭包一致：0=继承全局，1=强制直连，2=自定义。
-        let choice_labels: Vec<SharedString> = vec![
-            tr!(cx, "继承全局设置"),
-            tr!(cx, "强制直连"),
-            tr!(cx, "自定义代理"),
-        ];
-        let choice_selected = match form.proxy_choice {
-            ProxyChoice::Inherit => 0,
-            ProxyChoice::Direct => 1,
-            ProxyChoice::Custom(_) => 2,
+        let default_label = match self.network_prefs.default_profile() {
+            Some(profile) => tr!(cx, "跟随默认（{name}）", name = profile.display_name()),
+            None => tr!(cx, "跟随默认（当前直连）"),
         };
-        let kind_labels: Vec<SharedString> = vec![tr!(cx, "SOCKS5"), tr!(cx, "HTTP CONNECT")];
-        let kind_selected = if form.proxy_kind == ProxyKind::Socks5 {
-            0
-        } else {
-            1
-        };
+        let mut options: Vec<SharedString> = vec![default_label, tr!(cx, "强制直连")];
+        let mut choices: Vec<ProxyChoice> = vec![ProxyChoice::Inherit, ProxyChoice::Direct];
+        for profile in &self.network_prefs.proxies {
+            options.push(tr!(
+                cx,
+                "{name}（{kind} {addr}）",
+                name = profile.display_name(),
+                kind = profile.kind.label(),
+                addr = profile.addr()
+            ));
+            choices.push(ProxyChoice::Profile(profile.id));
+        }
+        let selected = choices
+            .iter()
+            .position(|choice| *choice == form.proxy_choice)
+            .unwrap_or(0);
+        let pick_choices = choices;
 
         let mut column = v_flex()
             .gap_3()
@@ -1865,47 +2060,121 @@ impl RuTermApp {
                 cx,
                 "proxy-choice",
                 tr!(cx, "代理方式"),
-                choice_labels,
-                choice_selected,
+                options,
+                selected,
                 move |index, form| {
-                    form.proxy_choice = match index {
-                        1 => ProxyChoice::Direct,
-                        2 => ProxyChoice::Custom(ProxyConfig::default()),
-                        _ => ProxyChoice::Inherit,
-                    };
+                    form.proxy_choice = pick_choices
+                        .get(index)
+                        .cloned()
+                        .unwrap_or(ProxyChoice::Inherit);
                 },
-            ));
-
-        if matches!(form.proxy_choice, ProxyChoice::Custom(_)) {
-            column = column
-                .child(labeled_select(
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("proxy-manage")
+                            .label(tr!(cx, "管理代理…"))
+                            .secondary()
+                            .outline()
+                            .compact()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings_at(SETTINGS_TAB_NETWORK, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(tr!(cx, "在设置里新增、编辑或删除代理")),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(pal.border)
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(self.proxy_route_preview(cx, form)),
+            );
+        // 有跳板机时说明第一跳的代理归属，避免在目标主机上配的代理被误解。
+        if let Some(jump) = form
+            .jump
+            .and_then(|id| self.hosts.iter().find(|host| host.id == id))
+        {
+            let jump_override = jump
+                .extras
+                .proxy
+                .as_ref()
+                .is_some_and(|choice| !matches!(choice, ProxyChoice::Inherit));
+            let hint = if jump_override {
+                tr!(
                     cx,
-                    "proxy-kind",
-                    tr!(cx, "代理类型"),
-                    kind_labels,
-                    kind_selected,
-                    move |index, form| {
-                        form.proxy_kind = if index == 0 {
-                            ProxyKind::Socks5
-                        } else {
-                            ProxyKind::Http
-                        };
-                    },
-                ))
-                .child(labeled_field(tr!(cx, "代理主机"), &form.proxy_host, pal))
-                .child(labeled_field(tr!(cx, "代理端口"), &form.proxy_port, pal))
-                .child(labeled_field(
-                    tr!(cx, "用户名（可选）"),
-                    &form.proxy_user,
-                    pal,
-                ))
-                .child(labeled_field(
-                    tr!(cx, "密码（可选）"),
-                    &form.proxy_password,
-                    pal,
-                ));
+                    "第一跳经跳板机连接，优先使用跳板机「{name}」自身的代理设置。",
+                    name = Self::host_title(jump)
+                )
+            } else {
+                tr!(
+                    cx,
+                    "第一跳经跳板机连接；跳板机未单独设置代理，沿用这里的代理选择。"
+                )
+            };
+            column = column.child(div().text_xs().text_color(pal.muted).child(hint));
         }
         column.into_any_element()
+    }
+
+    /// 连接路径预览：本机 → [代理] → [跳板机] → 目标。
+    fn proxy_route_preview(&self, cx: &Context<Self>, form: &NewHostForm) -> SharedString {
+        let host = form.host.read(cx).value().trim().to_string();
+        let port = form.port.read(cx).value().trim().to_string();
+        let target = if host.is_empty() {
+            tr!(cx, "目标").to_string()
+        } else if port.is_empty() {
+            host
+        } else {
+            format!("{host}:{port}")
+        };
+        let jump = form
+            .jump
+            .and_then(|id| self.hosts.iter().find(|item| item.id == id));
+        // 第一跳（本机 → 跳板机或目标）的代理：跳板机显式配置优先，否则用目标的选择。
+        let effective = match jump {
+            Some(jump) => match jump.extras.proxy.as_ref() {
+                Some(choice) if !matches!(choice, ProxyChoice::Inherit) => Some(choice.clone()),
+                _ => Some(form.proxy_choice.clone()),
+            },
+            None => Some(form.proxy_choice.clone()),
+        };
+        let proxy_name: Option<SharedString> = match effective {
+            Some(ProxyChoice::Direct) => None,
+            Some(ProxyChoice::Profile(id)) => self
+                .network_prefs
+                .profile(id)
+                .map(|profile| SharedString::from(profile.display_name())),
+            Some(ProxyChoice::Custom(cfg)) => Some(tr!(cx, "自定义 {addr}", addr = cfg.addr())),
+            Some(ProxyChoice::Inherit) | None => self
+                .network_prefs
+                .default_profile()
+                .map(|profile| SharedString::from(profile.display_name())),
+        };
+        let mut route = tr!(cx, "本机").to_string();
+        if let Some(name) = proxy_name {
+            route.push_str(&tr!(cx, " → 代理（{name}）", name = name));
+        }
+        if let Some(jump) = jump {
+            route.push_str(&tr!(
+                cx,
+                " → 跳板机（{name}）",
+                name = Self::host_title(jump)
+            ));
+        }
+        route.push_str(&tr!(cx, " → 目标（{target}）", target = target));
+        SharedString::from(route)
     }
 
     /// 分组偏好落库；加密库不可用时退回旧 settings.json。
@@ -2049,41 +2318,71 @@ impl RuTermApp {
     }
 }
 
-/// 估算当前分栏的字段区内容高度，让字段少的分栏不被撑成整屏空白。
-///
-/// 数值按控件尺寸向上取整：一行带标签输入框约 58–62，下拉 / 分段行约 54。
-/// 估算偏大几像素只会多点空白，偏小才需要滚动，因此宁可略宽松。
-fn estimated_section_height(protocol: ProtocolKind, auth: AuthMethod, section: FormSection) -> f32 {
-    const HEAD: f32 = 56.0; // 分栏标题 + 说明
-    const ROW: f32 = 66.0; // 单行字段（标签 + 输入控件 + 间距）
-    const PAD: f32 = 32.0; // 字段区上下内边距
-
-    let rows: f32 = match section {
-        FormSection::Session => {
-            let mut rows = 3.0; // 展示名 / 地址 / 端口（或设备）行
-            if protocol != ProtocolKind::Serial {
-                rows += 0.0; // 用户名与端口同行
-            }
-            if matches!(protocol, ProtocolKind::Rdp | ProtocolKind::Vnc) {
-                rows += 1.1; // 密码输入 + 保存勾选
-            }
-            rows += 1.0; // 分组 / 跳板机
-            rows
-        }
-        FormSection::Auth => {
-            let mut rows = 1.2; // 认证方式标签 + 分段按钮
-            if auth == AuthMethod::IdentityFile {
-                rows += 4.6; // 私钥来源 / 路径或导入 / 口令 / 保存勾选
-            }
-            rows
-        }
-        FormSection::Terminal => 1.8,
-        FormSection::Serial => 4.8, // 串口下拉 + 三排串口参数
-        FormSection::Ws => 3.6,     // 对端类型 + 说明 + 路径 + TLS
-        // 自定义时多出类型 + 四个字段，按最多情况估高；继承/直连时偏高无妨（内容可滚动）。
-        FormSection::Proxy => 6.8,
+/// 把一台既有端点的字段完整载入表单（多协议机器编辑时点击另一个协议标签切换端点）。
+/// 密码 / 私钥口令 / 导入的私钥只保留在内存，不回填；切端点后清空，避免带到别的端点。
+pub(super) fn load_host_into_form(
+    form: &mut NewHostForm,
+    host: &HostConfig,
+    window: &mut Window,
+    cx: &mut Context<RuTermApp>,
+) {
+    form.protocol = host.protocol;
+    form.editing = Some(host.id);
+    form.machine_id = host.machine_id;
+    let host_placeholder = if host.protocol == ProtocolKind::Serial {
+        tr!(cx, "设备路径（COM3 / /dev/ttyUSB0）")
+    } else {
+        tr!(cx, "host 或 IP")
     };
-    (HEAD + PAD + rows * ROW).max(140.0)
+    form.host.update(cx, |state, cx| {
+        state.set_placeholder(host_placeholder, window, cx);
+        state.set_value(host.host.clone(), window, cx);
+    });
+    form.name.update(cx, |state, cx| {
+        state.set_value(host.name.clone(), window, cx);
+    });
+    form.port.update(cx, |state, cx| {
+        state.set_value(host.port.to_string(), window, cx);
+    });
+    form.user.update(cx, |state, cx| {
+        state.set_value(host.user.clone(), window, cx);
+    });
+    form.key_path.update(cx, |state, cx| {
+        state.set_value(host.key_path.clone(), window, cx);
+    });
+    form.passphrase.update(cx, |state, cx| {
+        state.set_value(String::new(), window, cx);
+    });
+    form.password.update(cx, |state, cx| {
+        state.set_value(String::new(), window, cx);
+    });
+    form.key_inline = host.key_inline;
+    form.key_data = None;
+    form.key_label = None;
+    form.save_secret = false;
+    form.auth = host.auth;
+    form.jump = host.proxy_jump;
+    let serial = host.extras.serial.unwrap_or_default();
+    form.baud = serial.baud;
+    form.data_bits = serial.data_bits;
+    form.parity = serial.parity;
+    form.stop_bits = serial.stop_bits;
+    form.flow = serial.flow;
+    let ws = host.extras.ws.clone().unwrap_or_default();
+    form.ws_path.update(cx, |state, cx| {
+        state.set_value(ws.path.clone(), window, cx);
+    });
+    form.ws_tls = ws.tls;
+    form.ws_mode = ws.mode;
+    form.x11_forward = host.extras.ssh.clone().unwrap_or_default().x11_forward;
+    form.proxy_choice = match host.extras.proxy.clone().unwrap_or(ProxyChoice::Inherit) {
+        // 旧版内联配置在进入表单前已并入代理管理器；这里兜底回退到跟随默认。
+        ProxyChoice::Custom(_) => ProxyChoice::Inherit,
+        choice => choice,
+    };
+    if !FormSection::for_protocol(host.protocol).contains(&form.section) {
+        form.section = FormSection::Session;
+    }
 }
 
 /// 分栏标题 + 一行说明（WindTerm 表单页顶部同款结构）。

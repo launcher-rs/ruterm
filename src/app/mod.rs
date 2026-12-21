@@ -175,6 +175,10 @@ pub(crate) struct RuTermApp {
     confirm_delete: Option<i64>,
     /// 重设 SSH 凭据（清主机信任 + 已保存密码）的二次确认，用 id 定位主机。
     confirm_trust: Option<i64>,
+    /// 编辑多协议主机时删除单个协议连接的二次确认（主机端点 id）。
+    confirm_delete_endpoint: Option<i64>,
+    /// 多协议机器双击后的协议选择浮层：待选的端点 id 列表。
+    machine_choice: Option<Vec<i64>>,
     /// 多行粘贴确认：目标标签 id 与待粘文本。
     confirm_paste: Option<(usize, String)>,
     /// 确认弹窗里「本次运行不再提示」的勾选态（打开弹窗时重置）。
@@ -539,6 +543,8 @@ impl RuTermApp {
             group_prompt: None,
             confirm_delete: None,
             confirm_trust: None,
+            confirm_delete_endpoint: None,
+            machine_choice: None,
             confirm_paste: None,
             paste_confirm_checked: false,
             paste_confirm_disabled: false,
@@ -1211,6 +1217,8 @@ impl RuTermApp {
             || self.settings.is_some()
             || self.confirm_delete.is_some()
             || self.confirm_trust.is_some()
+            || self.confirm_delete_endpoint.is_some()
+            || self.machine_choice.is_some()
             || self.confirm_paste.is_some()
             || self.about_open
             || self.update_dialog.is_some()
@@ -1512,6 +1520,96 @@ impl RuTermApp {
                             MouseButton::Left,
                             cx.listener(|_, _, _, cx| {
                                 // 阻止卡片内点击冒泡到遮罩（否则点对话框也会关闭）。
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .into_any_element();
+        }
+        // 多协议机器双击：先选要打开的协议，避免总是静默连到代表协议（SSH）。
+        if self.machine_choice.is_some() {
+            return self.render_machine_choice_dialog(&pal, cx);
+        }
+        // 编辑多协议主机时删除单个协议连接：只删这一条，保留同机其它协议。
+        if let Some(id) = self.confirm_delete_endpoint {
+            let protocol = self
+                .hosts
+                .iter()
+                .find(|host| host.id == id)
+                .map(|host| host.protocol.label().to_string())
+                .unwrap_or_else(|| tr!(cx, "该连接").to_string());
+            let addr = self
+                .hosts
+                .iter()
+                .find(|host| host.id == id)
+                .map(|host| host.addr())
+                .unwrap_or_default();
+            return v_flex()
+                .id("delete-endpoint-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(rgpui::hsla(0.0, 0.0, 0.0, 0.45))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.cancel_delete_endpoint(cx);
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("delete-endpoint-dialog")
+                        .w(px(360.0))
+                        .gap_3()
+                        .p_4()
+                        .rounded(px(8.0))
+                        .bg(pal.card_bg)
+                        .border_1()
+                        .border_color(pal.border)
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(rgpui::FontWeight(600.0))
+                                .child(tr!(cx, "删除 {protocol} 连接？", protocol = protocol)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.muted)
+                                .child(tr!(
+                                    cx,
+                                    "只删除这台机器上的 {protocol} 连接（{addr}），其它协议连接保留。若已保存密码/口令，将一并从加密库中清除。",
+                                    protocol = protocol,
+                                    addr = addr
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(
+                                    Button::new("cancel-delete-endpoint")
+                                        .label(tr!(cx, "取消"))
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_delete_endpoint(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("confirm-delete-endpoint")
+                                        .label(tr!(cx, "删除"))
+                                        .danger()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_delete_endpoint_now(window, cx);
+                                        })),
+                                ),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| {
                                 cx.stop_propagation();
                             }),
                         ),

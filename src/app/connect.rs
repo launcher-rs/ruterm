@@ -41,13 +41,30 @@ impl RuTermApp {
         self.auth_gate.ready() && self.vault.is_some() && !self.vault_maintenance
     }
 
-    /// 解析一次连接最终使用的出站代理：主机覆盖 > 全局 > 直连。
+    /// 解析一次连接最终使用的出站代理：主机选择 > 默认代理 > 直连。
     /// 各协议 start 方法在建连前调用；重连时会重新解析，因此无需进 Resume 快照。
     fn proxy_for(&self, source: Option<&HostConfig>) -> Option<crate::sessions::ProxyConfig> {
         crate::protocols::proxy::resolve(
             source.and_then(|host| host.extras.proxy.as_ref()),
             &self.network_prefs,
         )
+    }
+
+    /// SSH 第一跳（本机 → 跳板机或目标）的代理：跳板机自身显式配置的代理优先，
+    /// 否则沿用目标主机的选择（通常是「跟随默认」）。跳板机之后的跳走 direct-tcpip，
+    /// 不再经过代理。
+    fn first_hop_proxy_for(&self, host: &HostConfig) -> Option<crate::sessions::ProxyConfig> {
+        if let Some(jump) = host
+            .proxy_jump
+            .and_then(|id| self.hosts.iter().find(|item| item.id == id))
+        {
+            let choice = jump.extras.proxy.as_ref();
+            if choice.is_some_and(|choice| !matches!(choice, crate::sessions::ProxyChoice::Inherit))
+            {
+                return crate::protocols::proxy::resolve(choice, &self.network_prefs);
+            }
+        }
+        self.proxy_for(Some(host))
     }
 
     /// 会话日志开关打开时，为本次会话新建落盘文件；关闭或打开失败返回 None
@@ -554,6 +571,10 @@ impl RuTermApp {
             host: host.clone(),
             secret_from_vault,
         };
+        let first_hop_proxy = match host.as_ref() {
+            Some(host) => self.first_hop_proxy_for(host),
+            None => self.proxy_for(None),
+        };
         let crate::session::SshSession {
             handle:
                 crate::protocols::SessionHandle {
@@ -567,7 +588,7 @@ impl RuTermApp {
             commands,
         } = crate::session::start(
             target,
-            self.proxy_for(host.as_ref()),
+            first_hop_proxy,
             handles,
             self.vault.clone(),
             Duration::from_secs(self.session_prefs.connect_timeout),

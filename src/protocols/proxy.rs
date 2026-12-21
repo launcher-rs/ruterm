@@ -16,24 +16,26 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::sessions::{NetworkPrefs, ProxyChoice, ProxyConfig, ProxyKind};
+use crate::sessions::{NetworkPrefs, ProxyChoice, ProxyConfig, ProxyKind, ProxyProfile};
 
-/// 解析一台主机最终使用的代理：主机覆盖 > 全局 > 直连。
+/// 解析一台主机最终使用的代理：主机选择 > 默认代理 > 直连。
 ///
-/// - `ProxyChoice::Direct`：这台主机强制直连，忽略全局。
-/// - `ProxyChoice::Custom(cfg)`：用主机自己的参数（无需检查全局开关）。
-/// - `ProxyChoice::Inherit`：跟随全局开关，且全局代理参数有效才启用。
+/// - `ProxyChoice::Direct`：这台主机强制直连，忽略默认代理。
+/// - `ProxyChoice::Profile(id)`：使用代理管理器里对应档案（无需检查默认开关）。
+/// - `ProxyChoice::Custom(cfg)`：旧版内联配置（兼容旧数据）。
+/// - `ProxyChoice::Inherit`：跟随默认代理，且档案参数有效才启用。
 pub fn resolve(choice: Option<&ProxyChoice>, global: &NetworkPrefs) -> Option<ProxyConfig> {
     match choice {
         Some(ProxyChoice::Direct) => None,
+        Some(ProxyChoice::Profile(id)) => global
+            .profile(*id)
+            .filter(|profile| profile.is_valid())
+            .map(ProxyProfile::config),
         Some(ProxyChoice::Custom(cfg)) => Some(cfg.clone()).filter(|cfg| cfg.is_valid()),
-        Some(ProxyChoice::Inherit) | None => {
-            if global.enabled {
-                Some(global.proxy.clone()).filter(|cfg| cfg.is_valid())
-            } else {
-                None
-            }
-        }
+        Some(ProxyChoice::Inherit) | None => global
+            .default_profile()
+            .map(ProxyProfile::config)
+            .filter(|cfg| cfg.is_valid()),
     }
 }
 
@@ -311,14 +313,32 @@ mod tests {
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
     }
 
+    fn prefs_with(default: Option<ProxyProfile>, others: Vec<ProxyProfile>) -> NetworkPrefs {
+        let mut proxies = others;
+        if let Some(profile) = default.clone() {
+            proxies.push(profile);
+        }
+        NetworkPrefs::new(default.map(|profile| profile.id), proxies)
+    }
+
+    fn profile(id: i64, kind: ProxyKind, host: &str, port: u16) -> ProxyProfile {
+        ProxyProfile::from_config(id, format!("p{id}"), &cfg(kind, host, port))
+    }
+
     #[test]
-    fn resolve_honors_direct_custom_inherit() {
-        let global = NetworkPrefs {
-            enabled: true,
-            proxy: cfg(ProxyKind::Socks5, "global.example", 1080),
-        };
+    fn resolve_honors_direct_profile_inherit() {
+        let global = prefs_with(
+            Some(profile(1, ProxyKind::Socks5, "global.example", 1080)),
+            vec![profile(2, ProxyKind::Http, "other.example", 8080)],
+        );
         assert!(resolve(Some(&ProxyChoice::Direct), &global).is_none());
 
+        assert_eq!(
+            resolve(Some(&ProxyChoice::Profile(2)), &global)
+                .unwrap()
+                .addr(),
+            "other.example:8080"
+        );
         let custom = ProxyChoice::Custom(cfg(ProxyKind::Http, "custom.example", 8080));
         assert_eq!(
             resolve(Some(&custom), &global).unwrap().addr(),
@@ -336,24 +356,48 @@ mod tests {
             "global.example:1080"
         );
 
-        let disabled = NetworkPrefs {
-            enabled: false,
-            ..global.clone()
-        };
+        let disabled = prefs_with(
+            None,
+            vec![profile(2, ProxyKind::Http, "other.example", 8080)],
+        );
         assert!(resolve(None, &disabled).is_none());
-        // 主机覆盖不受全局开关影响。
-        assert!(resolve(Some(&custom), &disabled).is_some());
+        // 主机指定档案不受默认代理开关影响。
+        assert!(resolve(Some(&ProxyChoice::Profile(2)), &disabled).is_some());
     }
 
     #[test]
     fn resolve_rejects_invalid_proxy() {
-        let global = NetworkPrefs {
-            enabled: true,
-            proxy: cfg(ProxyKind::Socks5, "", 0),
-        };
+        let global = prefs_with(
+            Some(profile(1, ProxyKind::Socks5, "", 0)),
+            vec![profile(2, ProxyKind::Http, "ok.example", 0)],
+        );
         assert!(resolve(None, &global).is_none());
+        assert!(resolve(Some(&ProxyChoice::Profile(2)), &global).is_none());
         let custom = ProxyChoice::Custom(cfg(ProxyKind::Http, "ok.example", 0));
         assert!(resolve(Some(&custom), &global).is_none());
+    }
+
+    #[test]
+    fn legacy_network_prefs_migrates_to_profile() {
+        let legacy = r#"{"enabled":true,"proxy":{"kind":"http","host":"legacy.example","port":3128,"username":"u","password":"p"}}"#;
+        let prefs = NetworkPrefs::from_json(legacy);
+        assert_eq!(prefs.proxies.len(), 1);
+        assert_eq!(prefs.proxies[0].id, 1);
+        assert_eq!(prefs.default_proxy, Some(1));
+        assert_eq!(resolve(None, &prefs).unwrap().addr(), "legacy.example:3128");
+        // 重新序列化后不再写出旧字段。
+        let json = prefs.to_json();
+        assert!(!json.contains("\"enabled\""));
+        assert!(!json.contains("\"proxy\""));
+        let roundtrip = NetworkPrefs::from_json(&json);
+        assert_eq!(roundtrip, prefs);
+
+        let off = NetworkPrefs::from_json(
+            r#"{"enabled":false,"proxy":{"kind":"socks5","host":"kept.example","port":1080}}"#,
+        );
+        assert_eq!(off.proxies.len(), 1);
+        assert_eq!(off.default_proxy, None);
+        assert!(resolve(None, &off).is_none());
     }
 
     #[tokio::test]

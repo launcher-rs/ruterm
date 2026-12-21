@@ -784,6 +784,7 @@ impl MachinePrefs {
                 name,
                 address: address.to_string(),
                 favorite: false,
+                default_host_id: None,
             },
         );
         id
@@ -854,6 +855,7 @@ impl MachinePrefs {
                         name: host.name.clone(),
                         address: host.host.clone(),
                         favorite: host.favorite,
+                        default_host_id: None,
                     },
                 );
                 prefs.next_id = prefs.next_id.max(host.machine_id + 1);
@@ -864,6 +866,7 @@ impl MachinePrefs {
     }
 
     /// 删除端点时清掉归属；若该机器已无任何端点，顺带删掉机器实体。
+    /// 若删掉的正好是默认打开端点，清掉默认标记（其余端点保持未设置，双击重新弹选择）。
     pub(super) fn forget(&mut self, host_id: i64) {
         let Some(machine_id) = self.links.remove(&host_id.to_string()) else {
             return;
@@ -871,7 +874,35 @@ impl MachinePrefs {
         let still_used = self.links.values().any(|id| *id == machine_id);
         if !still_used {
             self.machines.remove(&machine_id.to_string());
+        } else if let Some(machine) = self.machines.get_mut(&machine_id.to_string())
+            && machine.default_host_id == Some(host_id)
+        {
+            machine.default_host_id = None;
         }
+    }
+
+    /// 某台机器当前生效的默认打开端点：必须是仍挂在机器上的端点，否则视为未设置。
+    pub(super) fn default_endpoint(&self, machine_id: i64) -> Option<i64> {
+        let machine = self.get(machine_id)?;
+        let host_id = machine.default_host_id?;
+        (self.machine_id_of(host_id) == Some(machine_id)).then_some(host_id)
+    }
+
+    /// 设置 / 清除某台机器的默认打开端点。`host_id` 不属于该机器时忽略。
+    /// 返回是否发生变化（据此决定是否回写）。
+    pub(super) fn set_default_endpoint(&mut self, machine_id: i64, host_id: Option<i64>) -> bool {
+        let next = match host_id {
+            Some(id) if self.machine_id_of(id) != Some(machine_id) => return false,
+            other => other,
+        };
+        let Some(machine) = self.machines.get_mut(&machine_id.to_string()) else {
+            return false;
+        };
+        if machine.default_host_id == next {
+            return false;
+        }
+        machine.default_host_id = next;
+        true
     }
 
     /// 机器当前挂载的端点 id（升序）。
@@ -1522,6 +1553,7 @@ mod tests {
                 name: "Known".to_string(),
                 address: "known.host".to_string(),
                 favorite: false,
+                default_host_id: None,
             },
         );
         prefs.next_id = 8;
@@ -1548,6 +1580,29 @@ mod tests {
         prefs.forget(1);
         assert_eq!(prefs.members_of(mid), vec![2]);
         prefs.forget(2);
+        assert!(prefs.get(mid).is_none());
+    }
+
+    #[test]
+    fn machine_default_endpoint_clears_when_endpoint_deleted() {
+        let mut hosts = vec![
+            endpoint(1, 0, "box.local", "SSH"),
+            endpoint(2, 0, "box.local", "RDP"),
+        ];
+        let mut prefs = MachinePrefs::default();
+        prefs.migrate(&mut hosts);
+        let mid = hosts[0].machine_id;
+        assert_eq!(prefs.default_endpoint(mid), None);
+        assert!(prefs.set_default_endpoint(mid, Some(2)));
+        assert_eq!(prefs.default_endpoint(mid), Some(2));
+        // 不属于该机器的端点不接受，也不影响已有默认值。
+        assert!(!prefs.set_default_endpoint(mid, Some(99)));
+        assert_eq!(prefs.default_endpoint(mid), Some(2));
+        // 删掉默认端点后自动清空默认标记。
+        prefs.forget(2);
+        assert_eq!(prefs.default_endpoint(mid), None);
+        // 删除非默认端点不影响默认标记。
+        prefs.forget(1);
         assert!(prefs.get(mid).is_none());
     }
 

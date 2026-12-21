@@ -84,23 +84,72 @@ impl RuTermApp {
         };
         // 服务器重装 / 改密码后，用户需要同时重记主机指纹和改保存的密码。
         // 只对 SSH 主机显示；私钥与密码主机都适用。
-        // 一台机器已配置的协议：菜单只补未配置的那些（串口是本机设备路径，不复用地址）。
-        let machine_protocols: Vec<ProtocolKind> = match &target {
+        // 机器的全部端点与默认打开端点：右键「打开」按协议直连，勾选标记默认项。
+        let (machine_protocols, machine_hosts, default_endpoint): (
+            Vec<ProtocolKind>,
+            Vec<HostConfig>,
+            Option<i64>,
+        ) = match &target {
             MenuTarget::HostId(id) => {
                 let app = entity.read(cx);
                 let ids = app.machine_member_ids(*id);
-                app.hosts
+                let members: Vec<HostConfig> = app
+                    .hosts
                     .iter()
                     .filter(|host| ids.contains(&host.id))
-                    .map(|host| host.protocol)
-                    .collect()
+                    .cloned()
+                    .collect();
+                let default = app.machine_default_id(*id);
+                (
+                    members.iter().map(|host| host.protocol).collect(),
+                    members,
+                    default,
+                )
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new(), None),
         };
         let is_ssh = machine_protocols.contains(&ProtocolKind::Ssh);
         let menu = match &target {
             MenuTarget::HostId(id) => {
                 let id = *id;
+                let mut menu = menu;
+                if machine_hosts.len() > 1 {
+                    // 多协议机器：右键「打开」列出全部端点，选哪个协议直接连哪个。
+                    let sub_entity = entity.clone();
+                    let members = machine_hosts.clone();
+                    let default = default_endpoint;
+                    menu = menu.submenu(tr!(cx, "打开"), window, cx, move |submenu, _, _| {
+                        let mut submenu = submenu;
+                        for member in members.clone() {
+                            let member_id = member.id;
+                            let label = SharedString::from(format!(
+                                "{} {}",
+                                member.protocol.label(),
+                                member.addr()
+                            ));
+                            let sub_entity = sub_entity.clone();
+                            submenu = submenu.item(Self::menu_item(
+                                sub_entity,
+                                label,
+                                None,
+                                false,
+                                default == Some(member_id),
+                                move |this, window, cx| this.click_host(member_id, window, cx),
+                            ));
+                        }
+                        submenu
+                    });
+                } else {
+                    let target_id = machine_hosts.first().map(|host| host.id).unwrap_or(id);
+                    menu = menu.item(Self::menu_item(
+                        entity.clone(),
+                        tr!(cx, "打开"),
+                        None,
+                        false,
+                        false,
+                        move |this, window, cx| this.click_host(target_id, window, cx),
+                    ));
+                }
                 let mut menu = menu
                     .item(Self::menu_item(
                         entity.clone(),
@@ -113,121 +162,78 @@ impl RuTermApp {
                         },
                     ))
                     .separator();
-                // 「为这台机器添加协议」：同一地址换新协议（如 Ubuntu 上再加 RDP / VNC），
-                // 保存后会自动并回同一行，只多一个 chip。
-                let addable = [
-                    ProtocolKind::Ssh,
-                    ProtocolKind::Rdp,
-                    ProtocolKind::Vnc,
-                    ProtocolKind::Telnet,
-                    ProtocolKind::Tcp,
-                    ProtocolKind::Ws,
-                ];
-                let missing: Vec<ProtocolKind> = addable
-                    .into_iter()
-                    .filter(|protocol| !machine_protocols.contains(protocol))
-                    .collect();
-                if !missing.is_empty() {
-                    // 收进二级菜单，避免主菜单被一串协议撑得过长。
-                    let sub_entity = entity.clone();
-                    menu = menu.submenu(
-                        tr!(cx, "为这台机器添加连接"),
-                        window,
-                        cx,
-                        move |submenu, _, _| {
-                            let mut submenu = submenu;
-                            for protocol in missing.clone() {
-                                let label = protocol.label();
-                                let sub_entity = sub_entity.clone();
-                                submenu = submenu.item(Self::menu_item(
-                                    sub_entity,
-                                    label,
-                                    None,
-                                    false,
-                                    false,
-                                    move |this, window, cx| {
-                                        this.open_form_for_machine(id, protocol, window, cx);
-                                    },
-                                ));
-                            }
-                            submenu
-                        },
-                    );
-                    menu = menu.separator();
-                }
-                // 非手动排序下这几项不生效，禁用比隐藏更容易让人看懂现在为什么不动。
+                // 三项排序收进二级菜单，主菜单不再被占三行；非手动排序下子项禁用，
+                // 禁用比隐藏更容易让人看懂现在为什么不动。
+                let up_label = tr!(cx, "上移一位");
+                let down_label = tr!(cx, "下移一位");
+                let top_label = tr!(cx, "移到组内最前");
+                let order_entity = entity.clone();
+                menu = menu.submenu(tr!(cx, "调整顺序"), window, cx, move |submenu, _, _| {
+                    let mut submenu = submenu;
+                    for (label, action) in [
+                        (up_label.clone(), ReorderAction::Up),
+                        (down_label.clone(), ReorderAction::Down),
+                        (top_label.clone(), ReorderAction::Top),
+                    ] {
+                        let item_entity = order_entity.clone();
+                        submenu = submenu.item(
+                            Self::menu_item(
+                                item_entity,
+                                label,
+                                None,
+                                false,
+                                false,
+                                move |this, _, cx| this.reorder_host(id, action, cx),
+                            )
+                            .disabled(sort != SidebarSort::Manual),
+                        );
+                    }
+                    submenu
+                });
+                // Ping / 路由追踪属于辅助网络工具，同样收进二级菜单，减少主菜单噪音。
+                let ping_entity = entity.clone();
+                let trace_entity = entity.clone();
+                let trace_label = tr!(cx, "路由追踪");
                 menu = menu
-                    .item(
-                        Self::menu_item(
-                            entity.clone(),
-                            tr!(cx, "上移一位"),
-                            None,
-                            false,
-                            false,
-                            move |this, _, cx| this.reorder_host(id, ReorderAction::Up, cx),
-                        )
-                        .disabled(sort != SidebarSort::Manual),
-                    )
-                    .item(
-                        Self::menu_item(
-                            entity.clone(),
-                            tr!(cx, "下移一位"),
-                            None,
-                            false,
-                            false,
-                            move |this, _, cx| this.reorder_host(id, ReorderAction::Down, cx),
-                        )
-                        .disabled(sort != SidebarSort::Manual),
-                    )
-                    .item(
-                        Self::menu_item(
-                            entity.clone(),
-                            tr!(cx, "移到组内最前"),
-                            None,
-                            false,
-                            false,
-                            move |this, _, cx| this.reorder_host(id, ReorderAction::Top, cx),
-                        )
-                        .disabled(sort != SidebarSort::Manual),
-                    )
-                    .separator();
-                menu = menu
-                    .item(Self::menu_item(
-                        entity.clone(),
-                        "Ping",
-                        None,
-                        false,
-                        false,
-                        move |this, _, cx| {
-                            let Some(host) = this
-                                .hosts
-                                .iter()
-                                .find(|host| host.id == id)
-                                .map(|host| host.host.clone())
-                            else {
-                                return;
-                            };
-                            this.open_network_tool(&host, NetTool::Ping, cx);
-                        },
-                    ))
-                    .item(Self::menu_item(
-                        entity.clone(),
-                        tr!(cx, "路由追踪"),
-                        None,
-                        false,
-                        false,
-                        move |this, _, cx| {
-                            let Some(host) = this
-                                .hosts
-                                .iter()
-                                .find(|host| host.id == id)
-                                .map(|host| host.host.clone())
-                            else {
-                                return;
-                            };
-                            this.open_network_tool(&host, NetTool::TraceRoute, cx);
-                        },
-                    ))
+                    .submenu(tr!(cx, "网络工具"), window, cx, move |submenu, _, _| {
+                        submenu
+                            .item(Self::menu_item(
+                                ping_entity.clone(),
+                                "Ping",
+                                None,
+                                false,
+                                false,
+                                move |this, _, cx| {
+                                    let Some(host) = this
+                                        .hosts
+                                        .iter()
+                                        .find(|host| host.id == id)
+                                        .map(|host| host.host.clone())
+                                    else {
+                                        return;
+                                    };
+                                    this.open_network_tool(&host, NetTool::Ping, cx);
+                                },
+                            ))
+                            .item(Self::menu_item(
+                                trace_entity.clone(),
+                                trace_label.clone(),
+                                None,
+                                false,
+                                false,
+                                move |this, _, cx| {
+                                    let Some(host) = this
+                                        .hosts
+                                        .iter()
+                                        .find(|host| host.id == id)
+                                        .map(|host| host.host.clone())
+                                    else {
+                                        return;
+                                    };
+                                    this.open_network_tool(&host, NetTool::TraceRoute, cx);
+                                },
+                            ))
+                    })
                     .separator();
                 if is_ssh {
                     menu.item(Self::menu_item(
@@ -307,34 +313,42 @@ impl RuTermApp {
             MenuTarget::HostId(id) => {
                 let id = *id;
                 let current = current_group.clone();
-                let mut menu = menu
-                    .separator()
-                    .label(tr!(cx, "移动到分组"))
-                    .item(Self::menu_item(
-                        entity.clone(),
-                        UNGROUPED,
-                        None,
-                        false,
-                        current.is_none(),
-                        move |this, _, cx| {
-                            this.move_host(id, None, cx);
-                        },
-                    ));
-                for name in groups {
-                    let group = name.clone();
-                    let checked = current.as_ref() == Some(&name);
-                    menu = menu.item(Self::menu_item(
-                        entity.clone(),
-                        name,
-                        Some(IconName::Folder),
-                        false,
-                        checked,
-                        move |this, _, cx| {
-                            this.move_host(id, Some(group.clone()), cx);
-                        },
-                    ));
-                }
-                menu
+                let sub_entity = entity.clone();
+                let sub_groups = groups.clone();
+                // 分组可能很多，收进二级菜单，主菜单不再被一串组名撑长。
+                menu.separator().submenu(
+                    tr!(cx, "移动到分组"),
+                    window,
+                    cx,
+                    move |submenu, _, _| {
+                        let mut submenu = submenu;
+                        submenu = submenu.item(Self::menu_item(
+                            sub_entity.clone(),
+                            UNGROUPED,
+                            None,
+                            false,
+                            current.is_none(),
+                            move |this, _, cx| {
+                                this.move_host(id, None, cx);
+                            },
+                        ));
+                        for name in sub_groups.clone() {
+                            let group = name.clone();
+                            let checked = current.as_ref() == Some(&name);
+                            submenu = submenu.item(Self::menu_item(
+                                sub_entity.clone(),
+                                name,
+                                Some(IconName::Folder),
+                                false,
+                                checked,
+                                move |this, _, cx| {
+                                    this.move_host(id, Some(group.clone()), cx);
+                                },
+                            ));
+                        }
+                        submenu
+                    },
+                )
             }
             _ => menu,
         };

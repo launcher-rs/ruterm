@@ -841,6 +841,99 @@ impl RuTermApp {
         cx.notify();
     }
 
+    /// 删除机器下的单个协议端点（编辑多协议主机时移除某种协议），保留同机其它端点。
+    pub(super) fn delete_endpoint(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.iter().find(|host| host.id == id).cloned() else {
+            return;
+        };
+        let label = format!("{} {}", host.protocol.label(), host.addr());
+        self.hosts.retain(|host| host.id != id);
+        self.inline_keys.remove(&id);
+        self.recent_hosts.retain(|recent| *recent != id);
+        if let Some(vault) = self.vault.clone() {
+            cx.spawn(async move |_, _| {
+                if let Err(error) = vault.remove(id).await {
+                    log::warn!("凭据库删除失败: {error}");
+                }
+            })
+            .detach();
+        } else {
+            self.store.save(&self.hosts);
+        }
+        self.sidebar.forget(id);
+        if self.vault.is_some() {
+            let orphaned = self.jumps.forget(id);
+            for candidate in &mut self.hosts {
+                if orphaned.contains(&candidate.id) {
+                    candidate.proxy_jump = None;
+                }
+            }
+            self.protocols.forget(id);
+            self.host_extras.forget(id);
+        }
+        // 只清掉该端点的归属；机器上还有其它端点时保留机器实体与默认设置。
+        self.machines.forget(id);
+        self.persist_sidebar(cx);
+        self.persist_machines(cx);
+        if self.vault.is_some() {
+            self.persist_jumps(cx);
+            self.persist_protocols(cx);
+            self.persist_host_extras(cx);
+        }
+        self.status = tr!(cx, "已删除连接 {label}", label = label);
+        cx.notify();
+    }
+
+    /// 编辑弹窗里「删除此协议连接」：进入二次确认，不直接动手。
+    pub(super) fn ask_delete_endpoint(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.hosts.iter().any(|host| host.id == id) {
+            self.confirm_delete_endpoint = Some(id);
+            cx.notify();
+        }
+    }
+
+    /// 取消删除单个协议连接。
+    pub(super) fn cancel_delete_endpoint(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete_endpoint = None;
+        cx.notify();
+    }
+
+    /// 确认删除当前编辑的协议连接：删完若同机还有其它协议，表单切到那个端点；
+    /// 一个都不剩则关闭表单。
+    pub(super) fn confirm_delete_endpoint_now(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.confirm_delete_endpoint.take() else {
+            return;
+        };
+        let next_id = self.new_host.as_ref().and_then(|form| {
+            form.machine_members
+                .iter()
+                .copied()
+                .find(|member| *member != id)
+        });
+        let next =
+            next_id.and_then(|next_id| self.hosts.iter().find(|host| host.id == next_id).cloned());
+        self.delete_endpoint(id, cx);
+        let mut close_form = false;
+        if let Some(form) = self.new_host.as_mut() {
+            form.machine_members.retain(|member| *member != id);
+            if form.editing == Some(id) {
+                match next {
+                    Some(host) => load_host_into_form(form, &host, window, cx),
+                    None => close_form = true,
+                }
+            }
+        }
+        if close_form {
+            self.new_host = None;
+            self.status = tr!(cx, "就绪");
+        }
+        cx.notify();
+    }
+
     /// 折叠 / 展开分组（文件夹）。
     pub(super) fn toggle_group(&mut self, name: &str, cx: &mut Context<Self>) {
         self.sidebar.toggle(name);
@@ -1073,6 +1166,40 @@ impl RuTermApp {
             .collect()
     }
 
+    /// 机器当前生效的默认打开端点 id（未设置 / 旧数据无机器实体时返回 None）。
+    pub(super) fn machine_default_id(&self, id: i64) -> Option<i64> {
+        let host = self.hosts.iter().find(|host| host.id == id)?;
+        if host.machine_id == 0 {
+            return None;
+        }
+        self.machines.default_endpoint(host.machine_id)
+    }
+
+    /// 切换某端点为机器的默认打开协议：双击直接连它；再点一次取消默认。
+    pub(super) fn toggle_machine_default(&mut self, host_id: i64, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.iter().find(|host| host.id == host_id).cloned() else {
+            return;
+        };
+        if host.machine_id == 0 || self.machines.get(host.machine_id).is_none() {
+            return;
+        }
+        let current = self.machines.default_endpoint(host.machine_id);
+        let next = if current == Some(host_id) {
+            None
+        } else {
+            Some(host_id)
+        };
+        if self.machines.set_default_endpoint(host.machine_id, next) {
+            self.persist_machines(cx);
+            self.status = if next.is_some() {
+                tr!(cx, "已设为默认打开方式，双击即可直接连接")
+            } else {
+                tr!(cx, "已取消默认打开方式")
+            };
+            cx.notify();
+        }
+    }
+
     /// 切换收藏：作用于整台机器（同一地址的全部端点），保持一致。
     pub(super) fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
         let ids = self.machine_member_ids(id);
@@ -1249,6 +1376,168 @@ impl RuTermApp {
         .into_any_element()
     }
 
+    /// 多协议机器双击后的协议选择浮层：列出该机器全部端点（协议 + 地址），点哪个连哪个；
+    /// 每行右侧星标可设为默认打开协议（设置后双击直接连默认协议，不再弹此框）。
+    pub(super) fn render_machine_choice_dialog(
+        &self,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(ids) = self.machine_choice.clone() else {
+            return div().into_any_element();
+        };
+        let hosts: Vec<HostConfig> = ids
+            .iter()
+            .filter_map(|id| self.hosts.iter().find(|host| host.id == *id).cloned())
+            .collect();
+        let title = hosts
+            .first()
+            .map(|host| self.machine_title(host))
+            .unwrap_or_default();
+        let default_id = hosts
+            .first()
+            .and_then(|host| self.machine_default_id(host.id));
+        let hint: SharedString = match default_id {
+            Some(default_id) => {
+                let protocol = hosts
+                    .iter()
+                    .find(|host| host.id == default_id)
+                    .map(|host| host.protocol.label())
+                    .unwrap_or_default();
+                tr!(
+                    cx,
+                    "双击将直接打开 {protocol}；点击下方协议可直接连接，星标可改默认",
+                    protocol = protocol
+                )
+            }
+            None => tr!(
+                cx,
+                "{name} 配置了多个协议，选择要打开的一个；点「设为默认」后双击可直接打开",
+                name = title
+            ),
+        };
+        v_flex()
+            .id("machine-choice-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .items_center()
+            .justify_center()
+            .bg(rgpui::hsla(0.0, 0.0, 0.0, 0.45))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.machine_choice = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("machine-choice-dialog")
+                    .w(px(400.0))
+                    .gap_3()
+                    .p_4()
+                    .rounded(px(8.0))
+                    .bg(pal.card_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(rgpui::FontWeight(600.0))
+                                    .child(tr!(cx, "选择连接协议")),
+                            )
+                            .child(
+                                Button::new("close-machine-choice")
+                                    .label("×")
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.machine_choice = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(pal.muted).child(hint))
+                    .children(hosts.into_iter().map(|host| {
+                        let host_id = host.id;
+                        let is_default = default_id == Some(host_id);
+                        h_flex()
+                            .id(SharedString::from(format!("machine-choice-{host_id}")))
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(if is_default { pal.accent } else { pal.border })
+                            .cursor_pointer()
+                            .hover(|style| style.bg(pal.card_hover))
+                            .child(
+                                Icon::new(Self::host_icon(&host))
+                                    .small()
+                                    .text_color(pal.accent),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child(host.protocol.label()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child(host.addr()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("machine-default-{host_id}")))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if is_default { pal.accent } else { pal.border })
+                                    .text_color(if is_default { pal.accent } else { pal.muted })
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(pal.card_hover))
+                                    .child(if is_default {
+                                        tr!(cx, "★ 默认")
+                                    } else {
+                                        tr!(cx, "☆ 设为默认")
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_machine_default(host_id, cx);
+                                    })),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.machine_choice = None;
+                                this.click_host(host_id, window, cx);
+                            }))
+                    })),
+            )
+            .into_any_element()
+    }
+
     /// 机器副标题：`user@host`（串口直接是设备路径）。同一机器下各协议端口不同，
     /// 所以这里不写端口，端口信息交给右侧的协议 chip。
     pub(super) fn machine_subtitle(host: &HostConfig) -> String {
@@ -1286,21 +1575,36 @@ impl RuTermApp {
         // 没填展示名时标题直接用地址，避免整行只剩一行灰字。
         let title = self.machine_title(primary);
         let sort = self.sidebar.sort;
+        let member_ids: Vec<i64> = group
+            .members
+            .iter()
+            .filter_map(|index| self.hosts.get(*index).map(|host| host.id))
+            .collect();
 
-        // 同一协议出现多次（同机不同端口 / 用户）时，chip 上补地址用于区分。
+        // 同一协议出现多次（同机不同端口 / 用户）时，chip 上补最短的区分信息：
+        // 同地址多端口只写端口，避免把整段 user@host:port 塞进 chip 把行撑爆。
         let mut protocol_counts: HashMap<ProtocolKind, usize> = HashMap::new();
         for &index in &group.members {
             *protocol_counts
                 .entry(self.hosts[index].protocol)
                 .or_insert(0) += 1;
         }
-        let mut chips = h_flex().flex_shrink_0().gap_1();
+        let mut chips = h_flex().min_w_0().gap_1().overflow_hidden();
         for &index in &group.members {
             let member = &self.hosts[index];
             let member_id = member.id;
             let spec = crate::protocols::protocol_spec(member.protocol);
             let label = if protocol_counts.get(&member.protocol).copied().unwrap_or(0) > 1 {
-                format!("{} {}", spec.label, member.addr())
+                let same_host = group
+                    .members
+                    .iter()
+                    .filter(|&&idx| self.hosts[idx].protocol == member.protocol)
+                    .all(|&idx| self.hosts[idx].host == member.host);
+                if same_host && member.port != 0 {
+                    format!("{} :{}", spec.label, member.port)
+                } else {
+                    format!("{} {}", spec.label, member.addr())
+                }
             } else {
                 spec.label.to_string()
             };
@@ -1308,6 +1612,9 @@ impl RuTermApp {
                 div()
                     .id(SharedString::from(format!("{row_prefix}chip-{member_id}")))
                     .flex_shrink_0()
+                    .max_w(px(120.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
                     .text_xs()
                     .px_1()
                     .rounded(px(3.0))
@@ -1331,9 +1638,21 @@ impl RuTermApp {
             pal,
             px(22.0),
         )
-        // 双击才连接：手快点两下不会误开两条会话。
+        // 双击才连接：单协议直接连；多协议优先连已设的默认协议，未设默认才弹协议选择。
         .on_double_click(cx.listener(move |this, _, window, cx| {
-            this.click_host(id, window, cx);
+            if member_ids.len() > 1 {
+                if let Some(default_id) = this
+                    .machine_default_id(id)
+                    .filter(|default_id| member_ids.contains(default_id))
+                {
+                    this.click_host(default_id, window, cx);
+                } else {
+                    this.machine_choice = Some(member_ids.clone());
+                    cx.notify();
+                }
+            } else {
+                this.click_host(id, window, cx);
+            }
         }))
         .child(
             Icon::new(Self::host_icon(primary))
@@ -1344,7 +1663,10 @@ impl RuTermApp {
                     pal.muted
                 }),
         )
-        .child(
+        .child({
+            let subtitle = Self::machine_subtitle(primary);
+            // 展示名里已经带了地址（或标题本身就是地址）时不再重复一行副标题。
+            let show_subtitle = !subtitle.is_empty() && !title.contains(&subtitle);
             div()
                 .flex_1()
                 .min_w_0()
@@ -1355,14 +1677,16 @@ impl RuTermApp {
                         .font_weight(rgpui::FontWeight(500.0))
                         .child(title),
                 )
-                .child(
-                    div()
-                        .text_ellipsis()
-                        .text_xs()
-                        .text_color(pal.muted)
-                        .child(Self::machine_subtitle(primary)),
-                ),
-        )
+                .when(show_subtitle, |this| {
+                    this.child(
+                        div()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(subtitle),
+                    )
+                })
+        })
         // 协议小标签始终显示：单协议主机也能一眼看出是 SSH 还是 RDP/VNC/Telnet。
         .child(chips)
         .child(

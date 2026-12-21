@@ -312,31 +312,113 @@ impl ProxyConfig {
     }
 }
 
-/// 主机级代理选择：继承全局 / 强制直连 / 自定义覆盖。
+/// 代理管理器里的一个具名代理配置：可被多台主机复用，也可设为默认代理。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyProfile {
+    /// 稳定 id（新增时取现有最大 id + 1）。
+    #[serde(default)]
+    pub id: i64,
+    /// 展示名（列表与主机表单下拉里显示）。
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: ProxyKind,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+impl ProxyProfile {
+    /// 由旧版内联代理配置构造一个具名档案。
+    pub fn from_config(id: i64, name: impl Into<String>, config: &ProxyConfig) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            kind: config.kind,
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            password: config.password.clone(),
+        }
+    }
+
+    /// 转成连接层使用的代理参数。
+    pub fn config(&self) -> ProxyConfig {
+        ProxyConfig {
+            kind: self.kind,
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            password: self.password.clone(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.host.trim().is_empty() && self.port != 0
+    }
+
+    pub fn addr(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    /// 展示名：没填名字时退化为 `host:port`。
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.addr()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// 主机级代理选择：跟随默认代理 / 强制直连 / 指定某个代理档案。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProxyChoice {
-    /// 跟随全局代理设置（默认）。
+    /// 跟随默认代理设置（默认）。
     #[default]
     Inherit,
-    /// 这台主机强制直连，忽略全局代理。
+    /// 这台主机强制直连，忽略默认代理。
     Direct,
-    /// 用这台主机自己的代理参数覆盖全局。
+    /// 使用代理管理器里指定 id 的代理档案。
+    Profile(i64),
+    /// 旧版内联自定义代理：仅兼容旧数据读取，打开编辑时会转成具名档案。
     Custom(ProxyConfig),
 }
 
 /// 全局网络偏好（存 `settings.network`，JSON 字符串）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPrefs {
-    /// 是否启用全局出站代理；关闭时所有连接直连（除非主机显式覆盖）。
+    /// 默认代理（主机选择「跟随默认」时使用）；None 表示默认直连。
     #[serde(default)]
-    pub enabled: bool,
-    /// 全局代理参数。
+    pub default_proxy: Option<i64>,
+    /// 代理管理器里的全部具名代理。
     #[serde(default)]
-    pub proxy: ProxyConfig,
+    pub proxies: Vec<ProxyProfile>,
+    /// 旧版单全局代理字段：仅用于读取旧数据迁移，不再写回。
+    #[serde(default, rename = "enabled", skip_serializing)]
+    legacy_enabled: bool,
+    #[serde(default, rename = "proxy", skip_serializing)]
+    legacy_proxy: ProxyConfig,
 }
 
 impl NetworkPrefs {
+    /// 由默认代理与档案列表构造（旧版兼容字段留空）。
+    #[cfg(test)]
+    pub fn new(default_proxy: Option<i64>, proxies: Vec<ProxyProfile>) -> Self {
+        Self {
+            default_proxy,
+            proxies,
+            legacy_enabled: false,
+            legacy_proxy: ProxyConfig::default(),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
@@ -345,7 +427,52 @@ impl NetworkPrefs {
         if text.is_empty() {
             return Self::default();
         }
-        serde_json::from_str(text).unwrap_or_default()
+        let mut prefs: Self = serde_json::from_str(text).unwrap_or_default();
+        prefs.migrate_legacy();
+        prefs
+    }
+
+    /// 把旧版「启用开关 + 单个全局代理」迁成一条具名档案：
+    /// 开着就同时设为默认代理，关着也保留配置供用户手动选用。
+    fn migrate_legacy(&mut self) {
+        let proxy = std::mem::take(&mut self.legacy_proxy);
+        let enabled = std::mem::take(&mut self.legacy_enabled);
+        if !proxy.is_valid() {
+            return;
+        }
+        let id = self.next_id();
+        self.proxies
+            .push(ProxyProfile::from_config(id, "默认代理", &proxy));
+        if enabled && self.default_proxy.is_none() {
+            self.default_proxy = Some(id);
+        }
+    }
+
+    pub fn next_id(&self) -> i64 {
+        self.proxies
+            .iter()
+            .map(|profile| profile.id)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    pub fn profile(&self, id: i64) -> Option<&ProxyProfile> {
+        self.proxies.iter().find(|profile| profile.id == id)
+    }
+
+    pub fn default_profile(&self) -> Option<&ProxyProfile> {
+        self.default_proxy.and_then(|id| self.profile(id))
+    }
+
+    /// 删除一条代理档案；若它是默认代理则同时清掉默认选择。
+    pub fn remove_profile(&mut self, id: i64) -> Option<ProxyProfile> {
+        let index = self.proxies.iter().position(|profile| profile.id == id)?;
+        let removed = self.proxies.remove(index);
+        if self.default_proxy == Some(id) {
+            self.default_proxy = None;
+        }
+        Some(removed)
     }
 }
 
@@ -431,6 +558,9 @@ pub struct Machine {
     /// 机器是否收藏。
     #[serde(default)]
     pub favorite: bool,
+    /// 双击默认打开的端点 id；`None`＝未设置（多协议时双击弹选择框）。
+    #[serde(default)]
+    pub default_host_id: Option<i64>,
 }
 
 /// 一台机器在列表里的聚合：同一个主机地址上的多个协议端点（SSH / RDP / VNC…）
