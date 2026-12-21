@@ -1097,6 +1097,19 @@ impl RuTermApp {
         if active {
             self.status = tr!(cx, "正在连接远程桌面 {addr}…", addr = addr);
         }
+        // 按地址 + 协议找到来源主机，取它的代理覆盖（没有则用全局）。
+        let proxy = {
+            let kind = match desktop.protocol {
+                crate::desktop::Protocol::Rdp => crate::sessions::ProtocolKind::Rdp,
+                crate::desktop::Protocol::Vnc => crate::sessions::ProtocolKind::Vnc,
+            };
+            let choice = self
+                .hosts
+                .iter()
+                .find(|saved| saved.host == host && saved.port == port && saved.protocol == kind)
+                .and_then(|saved| saved.extras.proxy.as_ref());
+            crate::protocols::proxy::resolve(choice, &self.network_prefs)
+        };
         let config = crate::desktop::Config {
             protocol: desktop.protocol,
             host,
@@ -1106,6 +1119,7 @@ impl RuTermApp {
             username: (!desktop.username.is_empty()).then(|| desktop.username.clone()),
             domain: (!desktop.domain.is_empty()).then(|| desktop.domain.clone()),
             size: desktop.request_size,
+            proxy,
         };
         let handle = rgpui::tokio::Tokio::handle(cx);
         cx.spawn(async move |this, cx| {

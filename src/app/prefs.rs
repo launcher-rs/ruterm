@@ -1623,8 +1623,7 @@ mod tests {
                 baud: 9600,
                 ..Default::default()
             }),
-            ws: None,
-            ssh: None,
+            ..Default::default()
         };
         assert!(prefs.set(6, serial.clone()));
         assert!(!prefs.set(6, serial.clone()));

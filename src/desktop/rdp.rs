@@ -1068,6 +1068,7 @@ mod tests {
                     username: Some("ubuntu".into()),
                     domain: None,
                     size: (1024, 768),
+                    proxy: None,
                 }
             }
 
@@ -1165,6 +1166,7 @@ mod tests {
             username: Some("tester".to_owned()),
             domain: None,
             size: (1280, 800),
+            proxy: None,
         };
         let client = build_client_config(&config, SecurityMode::Negotiated).expect("配置有效");
         let codecs = &client
@@ -1193,6 +1195,7 @@ mod tests {
             username: Some("tester".to_owned()),
             domain: None,
             size: (1280, 800),
+            proxy: None,
         };
         let client = build_client_config(&config, SecurityMode::Negotiated).expect("配置有效");
         let connector = client.connector();
@@ -1217,6 +1220,7 @@ mod tests {
             username: Some("tester".to_owned()),
             domain: None,
             size: (1280, 800),
+            proxy: None,
         };
         let client = build_client_config(&config, SecurityMode::TlsOnly).expect("配置有效");
         let connector = client.connector();
@@ -1295,6 +1299,7 @@ mod tests {
                 username: Some(username.clone()),
                 domain: None,
                 size: (1024, 768),
+                proxy: None,
             };
             let client_config = build_client_config(&cfg, mode).expect("配置有效");
             let token = ironrdp_cliprdr_native::allocate_clipboard_session();

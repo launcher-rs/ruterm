@@ -70,6 +70,7 @@ pub fn start<C: AppContext>(
     url: String,
     mode: WsMode,
     fallback: Option<String>,
+    proxy: Option<crate::sessions::ProxyConfig>,
     handles: rgpui_term::ExternalHandles,
     connect_timeout: Duration,
     log: Option<crate::session::SessionLog>,
@@ -103,6 +104,7 @@ pub fn start<C: AppContext>(
             url,
             fallback,
             mode,
+            proxy,
             feed,
             ui_rx,
             started_flag,
@@ -151,6 +153,7 @@ async fn run(
     url: String,
     fallback: Option<String>,
     mode: WsMode,
+    proxy: Option<crate::sessions::ProxyConfig>,
     feed: crate::session::session_log::LoggingFeed,
     mut up_rx: mpsc::UnboundedReceiver<PtyBoundMessage>,
     started: Arc<AtomicBool>,
@@ -160,7 +163,13 @@ async fn run(
 ) -> Result<()> {
     let (stream, gateway) = tokio::time::timeout(
         connect_timeout,
-        connect_with_fallback(&url, fallback.as_deref(), mode),
+        connect_with_fallback(
+            &url,
+            fallback.as_deref(),
+            mode,
+            proxy.as_ref(),
+            connect_timeout,
+        ),
     )
     .await
     .map_err(|_| anyhow::anyhow!("连接超时（{} 秒）", connect_timeout.as_secs()))??;
@@ -255,14 +264,18 @@ async fn connect_with_fallback(
     url: &str,
     fallback: Option<&str>,
     mode: WsMode,
+    proxy: Option<&crate::sessions::ProxyConfig>,
+    connect_timeout: Duration,
 ) -> Result<(WsStream, Gateway)> {
-    match open_socket(url, mode).await {
+    match open_socket(url, mode, proxy, connect_timeout).await {
         Ok(pair) => Ok(pair),
         Err(WsError::Http(_)) => {
             if let Some(fallback) = fallback {
-                open_socket(fallback, mode).await.map_err(|error| {
-                    anyhow::anyhow!("无法连接 {url}（已回退 {fallback}）：{error}")
-                })
+                open_socket(fallback, mode, proxy, connect_timeout)
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("无法连接 {url}（已回退 {fallback}）：{error}")
+                    })
             } else {
                 Err(anyhow::anyhow!("无法连接 {url}：HTTP 握手被拒绝"))
             }
@@ -272,9 +285,14 @@ async fn connect_with_fallback(
 }
 
 /// 按模式发起 WebSocket 握手并解析最终网关类型。
-async fn open_socket(url: &str, mode: WsMode) -> std::result::Result<(WsStream, Gateway), WsError> {
+async fn open_socket(
+    url: &str,
+    mode: WsMode,
+    proxy: Option<&crate::sessions::ProxyConfig>,
+    connect_timeout: Duration,
+) -> std::result::Result<(WsStream, Gateway), WsError> {
     if mode == WsMode::Auto {
-        match connect_request(url, mode.subprotocol()).await {
+        match connect_request(url, mode.subprotocol(), proxy, connect_timeout).await {
             Ok((stream, response)) => {
                 let selected = response
                     .headers()
@@ -293,20 +311,26 @@ async fn open_socket(url: &str, mode: WsMode) -> std::result::Result<(WsStream, 
             Err(WsError::Protocol(ProtocolError::SecWebSocketSubProtocolError(
                 SubProtocolError::NoSubProtocol,
             ))) => {
-                let (stream, _) = connect_request(url, None).await?;
+                let (stream, _) = connect_request(url, None, proxy, connect_timeout).await?;
                 return Ok((stream, Gateway::Raw));
             }
             Err(error) => return Err(error),
         }
     }
-    let (stream, _) = connect_request(url, mode.subprotocol()).await?;
+    let (stream, _) = connect_request(url, mode.subprotocol(), proxy, connect_timeout).await?;
     Ok((stream, Gateway::from_mode(mode)))
 }
 
 /// 发起一次握手；`protocol` 给出时附加 `Sec-WebSocket-Protocol`。
+///
+/// 经代理时先用 [`crate::protocols::proxy::dial`] 建到目标的隧道流，再在它上面
+/// 做 WS 握手：`client_async_tls` 会按 URL scheme 决定明文 / TLS（wss 走 native-tls），
+/// HTTP Host 与 TLS SNI 仍取自 URL，因此代理只见目标地址、不改握手语义。
 async fn connect_request(
     url: &str,
     protocol: Option<&'static str>,
+    proxy: Option<&crate::sessions::ProxyConfig>,
+    connect_timeout: Duration,
 ) -> std::result::Result<(WsStream, Response), WsError> {
     let mut request = url.into_client_request()?;
     if let Some(protocol) = protocol {
@@ -314,7 +338,26 @@ async fn connect_request(
             .headers_mut()
             .insert("sec-websocket-protocol", HeaderValue::from_static(protocol));
     }
-    tokio_tungstenite::connect_async(request).await
+
+    if proxy.is_none() {
+        // 直连沿用 tungstenite 自带建连（含 DNS / TLS 的默认行为），零行为变化。
+        return tokio_tungstenite::connect_async(request).await;
+    }
+
+    // 经代理：从 URL 取权威 host 与端口交给 dial（不要用 URI 的 host header 覆盖）。
+    let uri = request.uri().clone();
+    let host = uri.host().unwrap_or("").to_string();
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
+    let stream = crate::protocols::proxy::dial(&host, port, proxy, connect_timeout)
+        .await
+        .map_err(|error| WsError::Io(std::io::Error::other(format!("{error:#}"))))?;
+    tokio_tungstenite::client_async_tls(request, stream).await
 }
 
 /// 连接后立即发送的初始化帧：
@@ -475,6 +518,7 @@ mod tests {
             format!("ws://127.0.0.1:{port}/echo"),
             None,
             WsMode::Raw,
+            None,
             feed,
             up_rx,
             started.clone(),
@@ -517,6 +561,7 @@ mod tests {
             format!("ws://127.0.0.1:{port}/ws"),
             None,
             WsMode::Auto,
+            None,
             feed,
             up_rx,
             started.clone(),
@@ -590,6 +635,7 @@ mod tests {
             format!("ws://127.0.0.1:{port}/ws"),
             None,
             WsMode::Auto,
+            None,
             feed,
             up_rx,
             started,
@@ -647,6 +693,7 @@ mod tests {
                 format!("ws://127.0.0.1:{port}/echo"),
                 None,
                 WsMode::Raw,
+                None,
                 feed,
                 up_rx,
                 started.clone(),

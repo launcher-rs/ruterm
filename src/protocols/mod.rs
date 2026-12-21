@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 
 use crate::sessions::ProtocolKind;
 
+pub(crate) mod proxy;
 pub(crate) mod serial;
 pub(crate) mod ssh;
 pub(crate) mod tcp;

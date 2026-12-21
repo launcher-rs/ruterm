@@ -1,0 +1,596 @@
+//! 出站正向代理：让 RuTerm 自己的 TCP 连接先经 SOCKS5 / HTTP CONNECT 代理再到目标，
+//! 解决「目标主机只有经代理才能到达」的场景（与 -D 动态转发的方向相反）。
+//!
+//! 核心是 [`dial`]：返回一个**已经连到目标主机**的 `tokio::net::TcpStream`。
+//! 隧道握手（SOCKS5 CONNECT / HTTP CONNECT）在本地完成，之后这条流对上层协议栈
+//! 就是一条普通的 TCP 连接——SSH / Telnet / TCP / VNC / WS 拿到它后照常握手即可，
+//! 无需感知代理存在。这也是本模块不侵入各协议字节逻辑的关键。
+//!
+//! 支持 SOCKS5 无认证与用户名 / 密码认证（RFC 1928 + RFC 1929）、HTTP CONNECT
+//! Basic 认证。DNS 解析交给代理端（CONNECT 请求携带域名而非本地解析后的 IP），
+//! 这样即使本机 DNS 解析不出目标、代理能解析也能连上。
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::sessions::{NetworkPrefs, ProxyChoice, ProxyConfig, ProxyKind};
+
+/// 解析一台主机最终使用的代理：主机覆盖 > 全局 > 直连。
+///
+/// - `ProxyChoice::Direct`：这台主机强制直连，忽略全局。
+/// - `ProxyChoice::Custom(cfg)`：用主机自己的参数（无需检查全局开关）。
+/// - `ProxyChoice::Inherit`：跟随全局开关，且全局代理参数有效才启用。
+pub fn resolve(choice: Option<&ProxyChoice>, global: &NetworkPrefs) -> Option<ProxyConfig> {
+    match choice {
+        Some(ProxyChoice::Direct) => None,
+        Some(ProxyChoice::Custom(cfg)) => Some(cfg.clone()).filter(|cfg| cfg.is_valid()),
+        Some(ProxyChoice::Inherit) | None => {
+            if global.enabled {
+                Some(global.proxy.clone()).filter(|cfg| cfg.is_valid())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// 经代理连到目标 `host:port`，返回可直接交给协议栈的 TCP 流。
+///
+/// `proxy` 为 `None` 时退化为普通 `TcpStream::connect`（直连）。
+/// `timeout` 覆盖「连代理服务器 + 隧道握手」整个过程。
+pub async fn dial(
+    host: &str,
+    port: u16,
+    proxy: Option<&ProxyConfig>,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    let Some(proxy) = proxy else {
+        return tokio::time::timeout(timeout, TcpStream::connect((host, port)))
+            .await
+            .context("直连超时")?
+            .with_context(|| format!("无法连接到 {host}:{port}"));
+    };
+
+    if !proxy.is_valid() {
+        bail!("代理地址不完整：{}", proxy.addr());
+    }
+
+    tokio::time::timeout(timeout, dial_inner(host, port, proxy))
+        .await
+        .with_context(|| format!("经代理 {} 连接 {host}:{port} 超时", proxy.addr()))?
+}
+
+async fn dial_inner(host: &str, port: u16, proxy: &ProxyConfig) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .with_context(|| format!("无法连接代理服务器 {}", proxy.addr()))?;
+    let _ = stream.set_nodelay(true);
+
+    match proxy.kind {
+        ProxyKind::Socks5 => socks5_connect(&mut stream, host, port, proxy).await?,
+        ProxyKind::Http => http_connect(&mut stream, host, port, proxy).await?,
+    }
+    Ok(stream)
+}
+
+/// SOCKS5 CONNECT（RFC 1928）：问候 →（可选认证）→ CONNECT → 读应答。
+async fn socks5_connect(
+    stream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    proxy: &ProxyConfig,
+) -> Result<()> {
+    let use_auth = !proxy.username.is_empty();
+    // 问候：版本 5，方法数，方法列表。带账号密码时同时提供 0x02，否则只提供 0x00。
+    let greeting: Vec<u8> = if use_auth {
+        vec![0x05, 0x02, 0x00, 0x02]
+    } else {
+        vec![0x05, 0x01, 0x00]
+    };
+    stream
+        .write_all(&greeting)
+        .await
+        .context("发送 SOCKS5 问候失败")?;
+
+    let method = read_exact(stream, 2, "SOCKS5 方法协商应答").await?;
+    if method[0] != 0x05 {
+        bail!("代理返回的不是 SOCKS5 协议（版本 {}）", method[0]);
+    }
+    match method[1] {
+        0x00 => {}
+        0x02 if use_auth => {
+            // RFC 1929：子协商版本 1，用户名 / 密码各带 1 字节长度前缀。
+            let user = proxy.username.as_bytes();
+            let pass = proxy.password.as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                bail!("SOCKS5 代理用户名 / 密码过长（上限 255 字节）");
+            }
+            let mut auth = Vec::with_capacity(2 + user.len() + 1 + pass.len());
+            auth.push(0x01);
+            auth.push(user.len() as u8);
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream
+                .write_all(&auth)
+                .await
+                .context("发送 SOCKS5 认证失败")?;
+            let reply = read_exact(stream, 2, "SOCKS5 认证应答").await?;
+            if reply[0] != 0x01 || reply[1] != 0x00 {
+                bail!("SOCKS5 代理认证失败（用户名或密码错误）");
+            }
+        }
+        0xFF => bail!("SOCKS5 代理没有可接受的认证方法"),
+        other => bail!("SOCKS5 代理选择了不支持的认证方法 0x{other:02x}"),
+    }
+
+    // CONNECT 请求：优先把域名交给代理解析（ATYP=3），解析不出才不回退——
+    // 走代理的意义正是让代理侧决定可达性。
+    let mut request = Vec::new();
+    request.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                request.push(0x01);
+                request.extend_from_slice(&v4.octets());
+            }
+            std::net::IpAddr::V6(v6) => {
+                request.push(0x04);
+                request.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        let name = host.as_bytes();
+        if name.len() > 255 {
+            bail!("目标域名过长，SOCKS5 无法承载（上限 255 字节）");
+        }
+        request.push(0x03);
+        request.push(name.len() as u8);
+        request.extend_from_slice(name);
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .await
+        .context("发送 SOCKS5 CONNECT 失败")?;
+
+    // 应答前 4 字节：VER / REP / RSV / ATYP。
+    let head = read_exact(stream, 4, "SOCKS5 CONNECT 应答").await?;
+    if head[0] != 0x05 {
+        bail!("SOCKS5 CONNECT 应答版本错误（{}）", head[0]);
+    }
+    if head[1] != 0x00 {
+        let reason = match head[1] {
+            0x01 => "一般失败",
+            0x02 => "规则禁止",
+            0x03 => "网络不可达",
+            0x04 => "主机不可达",
+            0x05 => "连接被拒绝",
+            0x06 => "TTL 超时",
+            0x07 => "命令不支持",
+            0x08 => "地址类型不支持",
+            _ => "未知错误",
+        };
+        bail!(
+            "SOCKS5 代理连接 {host}:{port} 失败：{reason}（0x{:02x}）",
+            head[1]
+        );
+    }
+    // 吃掉 BND.ADDR + BND.PORT（长度依 ATYP），these bytes are not needed.
+    let addr_len = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => read_exact(stream, 1, "SOCKS5 BND.ADDR 长度").await?[0] as usize,
+        other => bail!("SOCKS5 应答的地址类型不支持（0x{other:02x}）"),
+    };
+    read_exact(stream, addr_len + 2, "SOCKS5 BND.ADDR").await?;
+    Ok(())
+}
+
+/// HTTP CONNECT 隧道：发 `CONNECT host:port`，读到头部结束并检查状态码。
+async fn http_connect(
+    stream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    proxy: &ProxyConfig,
+) -> Result<()> {
+    // 域名直接写进请求行，由代理解析。
+    let authority = format!("{host}:{port}");
+    let mut request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+    );
+    if !proxy.username.is_empty() {
+        let token = base64_encode(format!("{}:{}", proxy.username, proxy.password).as_bytes());
+        request.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .context("发送 HTTP CONNECT 失败")?;
+
+    // 逐字节读到 \r\n\r\n（响应头可能很长，但隧道建立前的头不会无限大）。
+    let mut header = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .context("读取 HTTP CONNECT 应答失败")?;
+        if n == 0 {
+            bail!("代理在 HTTP CONNECT 应答前关闭了连接");
+        }
+        header.push(byte[0]);
+        if header.len() >= 4 && &header[header.len() - 4..] == b"\r\n\r\n" {
+            break;
+        }
+        if header.len() > 64 * 1024 {
+            bail!("HTTP CONNECT 应答头过大（超过 64 KiB）");
+        }
+    }
+    let header = String::from_utf8_lossy(&header);
+    let status_line = header.lines().next().unwrap_or("");
+    // 期望 `HTTP/1.1 200 ...`，兼容 1.0。
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|part| part.parse::<u16>().ok())
+        .unwrap_or(0);
+    if code != 200 {
+        let reason = if code == 407 {
+            "代理认证失败（407）".to_string()
+        } else if (400..600).contains(&code) {
+            format!("代理返回 HTTP {code}")
+        } else {
+            format!("代理应答异常：{}", status_line.trim())
+        };
+        bail!("HTTP CONNECT 建立隧道失败：{reason}");
+    }
+    Ok(())
+}
+
+/// 读满 n 字节，EOF 提前出现时给出明确错误。
+async fn read_exact(stream: &mut TcpStream, n: usize, what: &str) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .with_context(|| format!("读取{what}失败（连接被提前关闭）"))?;
+    Ok(buf)
+}
+
+/// 极简 base64 编码（仅用于 Proxy-Authorization: Basic，避免引入额外依赖）。
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::ProxyConfig;
+
+    fn cfg(kind: ProxyKind, host: &str, port: u16) -> ProxyConfig {
+        ProxyConfig {
+            kind,
+            host: host.to_string(),
+            port,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+
+    #[test]
+    fn base64_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+    }
+
+    #[test]
+    fn resolve_honors_direct_custom_inherit() {
+        let global = NetworkPrefs {
+            enabled: true,
+            proxy: cfg(ProxyKind::Socks5, "global.example", 1080),
+        };
+        assert!(resolve(Some(&ProxyChoice::Direct), &global).is_none());
+
+        let custom = ProxyChoice::Custom(cfg(ProxyKind::Http, "custom.example", 8080));
+        assert_eq!(
+            resolve(Some(&custom), &global).unwrap().addr(),
+            "custom.example:8080"
+        );
+
+        assert_eq!(
+            resolve(Some(&ProxyChoice::Inherit), &global)
+                .unwrap()
+                .addr(),
+            "global.example:1080"
+        );
+        assert_eq!(
+            resolve(None, &global).unwrap().addr(),
+            "global.example:1080"
+        );
+
+        let disabled = NetworkPrefs {
+            enabled: false,
+            ..global.clone()
+        };
+        assert!(resolve(None, &disabled).is_none());
+        // 主机覆盖不受全局开关影响。
+        assert!(resolve(Some(&custom), &disabled).is_some());
+    }
+
+    #[test]
+    fn resolve_rejects_invalid_proxy() {
+        let global = NetworkPrefs {
+            enabled: true,
+            proxy: cfg(ProxyKind::Socks5, "", 0),
+        };
+        assert!(resolve(None, &global).is_none());
+        let custom = ProxyChoice::Custom(cfg(ProxyKind::Http, "ok.example", 0));
+        assert!(resolve(Some(&custom), &global).is_none());
+    }
+
+    #[tokio::test]
+    async fn socks5_no_auth_handshake() {
+        // 假代理：读问候 → 回 0x05 0x00 → 读 CONNECT 请求 → 回成功应答 → 回显交换。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[0x05, 0x01, 0x00]);
+            socket.write_all(&[0x05, 0x00]).await.unwrap();
+            // CONNECT 请求：VER CMD RSV ATYP + len + "example.com" + port。
+            let mut head = [0u8; 4];
+            socket.read_exact(&mut head).await.unwrap();
+            assert_eq!(head, [0x05, 0x01, 0x00, 0x03]);
+            let len = socket.read_u8().await.unwrap() as usize;
+            let mut name = vec![0u8; len];
+            socket.read_exact(&mut name).await.unwrap();
+            assert_eq!(name, b"example.com");
+            let port = socket.read_u16().await.unwrap();
+            assert_eq!(port, 4444);
+            // 成功应答：VER REP RSV ATYP(IPv4) + 4 字节地址 + 2 字节端口。
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x11, 0x70])
+                .await
+                .unwrap();
+            // 隧道建立后回显一字节，验证 dial 返回的流可用。
+            socket.write_all(&[0xAB]).await.unwrap();
+        });
+
+        let mut stream = dial(
+            "example.com",
+            4444,
+            Some(&cfg(ProxyKind::Socks5, &addr.ip().to_string(), addr.port())),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let mut echo = [0u8; 1];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo[0], 0xAB);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_user_pass_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[0x05, 0x02, 0x00, 0x02]);
+            socket.write_all(&[0x05, 0x02]).await.unwrap();
+            // RFC1929 子协商：VER ULEN UNAME PLEN PASSWD。
+            let ver = socket.read_u8().await.unwrap();
+            assert_eq!(ver, 0x01);
+            let ulen = socket.read_u8().await.unwrap() as usize;
+            let mut user = vec![0u8; ulen];
+            socket.read_exact(&mut user).await.unwrap();
+            assert_eq!(user, b"alice");
+            let plen = socket.read_u8().await.unwrap() as usize;
+            let mut pass = vec![0u8; plen];
+            socket.read_exact(&mut pass).await.unwrap();
+            assert_eq!(pass, b"s3cret");
+            socket.write_all(&[0x01, 0x00]).await.unwrap();
+            // CONNECT 阶段。
+            let mut head = [0u8; 4];
+            socket.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[3], 0x01); // IPv4
+            let mut ip = [0u8; 4];
+            socket.read_exact(&mut ip).await.unwrap();
+            assert_eq!(ip, [10, 0, 0, 1]);
+            assert_eq!(socket.read_u16().await.unwrap(), 22);
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+
+        let mut proxy = cfg(ProxyKind::Socks5, &addr.ip().to_string(), addr.port());
+        proxy.username = "alice".into();
+        proxy.password = "s3cret".into();
+        dial("10.0.0.1", 22, Some(&proxy), Duration::from_secs(3))
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_with_basic_auth() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // 读到 \r\n\r\n。
+            let mut header = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                socket.read_exact(&mut byte).await.unwrap();
+                header.push(byte[0]);
+                if header.len() >= 4 && &header[header.len() - 4..] == b"\r\n\r\n" {
+                    break;
+                }
+            }
+            let text = String::from_utf8(header).unwrap();
+            assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
+            assert!(text.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let mut proxy = cfg(ProxyKind::Http, &addr.ip().to_string(), addr.port());
+        proxy.username = "user".into();
+        proxy.password = "pass".into();
+        dial("example.com", 443, Some(&proxy), Duration::from_secs(3))
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejects_407() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                socket.read_exact(&mut byte).await.unwrap();
+                header.push(byte[0]);
+                if header.len() >= 4 && &header[header.len() - 4..] == b"\r\n\r\n" {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let proxy = cfg(ProxyKind::Http, &addr.ip().to_string(), addr.port());
+        let err = dial("example.com", 80, Some(&proxy), Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("407"), "错误应含 407：{err:#}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_reports_auth_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[0x05, 0x02, 0x00, 0x02]);
+            socket.write_all(&[0x05, 0x02]).await.unwrap();
+            // 吞掉认证包（VER ULEN UNAME PLEN PASSWD）。
+            let mut rest = [0u8; 16];
+            let n = socket.read(&mut rest).await.unwrap();
+            assert!(n >= 2);
+            socket.write_all(&[0x01, 0x01]).await.unwrap(); // 认证失败
+        });
+        let mut proxy = cfg(ProxyKind::Socks5, &addr.ip().to_string(), addr.port());
+        proxy.username = "bad".into();
+        proxy.password = "bad".into();
+        let err = dial("example.com", 80, Some(&proxy), Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("认证失败"),
+            "错误应提示认证失败：{err:#}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_end_to_end_echo_roundtrip() {
+        // 真 echo 服务 + 假 SOCKS5 代理（把 CONNECT 的流接到 echo）→ dial 出的流双向往返。
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = socket.read(&mut buf).await.unwrap();
+            socket.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let target_port = echo_addr.port();
+        tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            // 握手：问候 → 无认证 → CONNECT(IPv4) → 成功应答。
+            let mut buf = [0u8; 16];
+            let n = client.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[0x05, 0x01, 0x00]);
+            client.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut head = [0u8; 4];
+            client.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[3], 0x01);
+            let mut ip = [0u8; 4];
+            client.read_exact(&mut ip).await.unwrap();
+            assert_eq!(ip, [127, 0, 0, 1]);
+            assert_eq!(client.read_u16().await.unwrap(), target_port);
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            // 把隧道接到真 echo 服务，双向转发。
+            let mut upstream = TcpStream::connect(echo_addr).await.unwrap();
+            tokio::io::copy_bidirectional(&mut client, &mut upstream)
+                .await
+                .unwrap();
+        });
+
+        let mut stream = dial(
+            "127.0.0.1",
+            target_port,
+            Some(&cfg(
+                ProxyKind::Socks5,
+                &proxy_addr.ip().to_string(),
+                proxy_addr.port(),
+            )),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        stream.write_all(b"proxy-roundtrip").await.unwrap();
+        let mut echo = [0u8; 15];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"proxy-roundtrip");
+    }
+}

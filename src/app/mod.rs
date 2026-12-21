@@ -187,6 +187,10 @@ pub(crate) struct RuTermApp {
     update_status: rgpui_extra::updater::ui::UpdateStatus,
     /// 检查更新偏好（镜像开关与前缀），随加密库 / settings.json 持久化。
     update_prefs: UpdatePrefs,
+    /// 全局网络偏好（出站代理开关与参数），同样双层持久化。
+    network_prefs: crate::sessions::NetworkPrefs,
+    /// 「设置 → 网络」的代理表单输入框（host/port/user/password）。
+    network_inputs: Option<NetworkInputs>,
     /// 设置弹窗里的镜像前缀输入框（多行，一行一个前缀）。
     update_mirror_input: Entity<InputState>,
     /// 镜像前缀输入框是否有尚未保存的修改（用于回填保护与状态提示）。
@@ -408,6 +412,7 @@ impl RuTermApp {
         let history = CommandHistory::from_json(&settings.history);
         let local_files = LocalFilesPrefs::from_json(&settings.local_files);
         let update_prefs = UpdatePrefs::from_json(&settings.update);
+        let network_prefs = crate::sessions::NetworkPrefs::from_json(&settings.network);
         // 终端配色预设管理器：全局一份，`TerminalView::set_theme` 与自建样式都从这里取。
         if !cx.has_global::<ThemeManager>() {
             cx.set_global(ThemeManager::new(None));
@@ -540,6 +545,8 @@ impl RuTermApp {
             about_open: false,
             update_status: rgpui_extra::updater::ui::UpdateStatus::default(),
             update_prefs,
+            network_prefs,
+            network_inputs: None,
             update_mirror_input,
             update_mirrors_dirty: false,
             mirror_probe: update::MirrorProbeState::default(),
@@ -960,6 +967,16 @@ impl RuTermApp {
                 let _ = this.update(cx, |this, cx| {
                     if this.update_prefs != prefs {
                         this.update_prefs = prefs;
+                        cx.notify();
+                    }
+                });
+            }
+            // 全局网络偏好（出站代理）同样以库内为准。
+            if let Ok(Some(json)) = vault.setting("network").await {
+                let prefs = crate::sessions::NetworkPrefs::from_json(&json);
+                let _ = this.update(cx, |this, cx| {
+                    if this.network_prefs != prefs {
+                        this.network_prefs = prefs;
                         cx.notify();
                     }
                 });

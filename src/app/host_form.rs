@@ -11,8 +11,8 @@ use rgpui::{
 
 use crate::NewHost;
 use crate::sessions::{
-    AuthMethod, HostConfig, HostExtras, ProtocolKind, SerialFlow, SerialParams, SerialParity,
-    WsMode, WsParams,
+    AuthMethod, HostConfig, HostExtras, ProtocolKind, ProxyChoice, ProxyConfig, ProxyKind,
+    SerialFlow, SerialParams, SerialParity, WsMode, WsParams,
 };
 use crate::tr;
 
@@ -48,6 +48,8 @@ pub(super) enum FormSection {
     Serial,
     /// WebSocket（仅 WS）：对端类型、URL 路径、TLS。
     Ws,
+    /// 代理（除串口外的 TCP 类协议）：继承全局 / 直连 / 自定义。
+    Proxy,
 }
 
 impl FormSection {
@@ -58,6 +60,7 @@ impl FormSection {
             FormSection::Terminal => "终端",
             FormSection::Serial => "串口",
             FormSection::Ws => "WebSocket",
+            FormSection::Proxy => "代理",
         }
     }
 
@@ -67,8 +70,10 @@ impl FormSection {
         match protocol {
             ProtocolKind::Ssh => sections.extend([FormSection::Auth, FormSection::Terminal]),
             ProtocolKind::Serial => sections.push(FormSection::Serial),
-            ProtocolKind::Ws => sections.push(FormSection::Ws),
-            ProtocolKind::Telnet | ProtocolKind::Tcp | ProtocolKind::Rdp | ProtocolKind::Vnc => {}
+            ProtocolKind::Ws => sections.extend([FormSection::Ws, FormSection::Proxy]),
+            ProtocolKind::Telnet | ProtocolKind::Tcp | ProtocolKind::Rdp | ProtocolKind::Vnc => {
+                sections.push(FormSection::Proxy)
+            }
         }
         sections
     }
@@ -81,6 +86,7 @@ impl FormSection {
             FormSection::Terminal => rgpui::IconName::Network,
             FormSection::Serial => rgpui::IconName::Cpu,
             FormSection::Ws => rgpui::IconName::Globe,
+            FormSection::Proxy => rgpui::IconName::Network,
         }
     }
 }
@@ -143,6 +149,14 @@ pub(super) struct NewHostForm {
     pub(super) serial_ports: Vec<String>,
     /// SSH 是否请求 X11 转发（仅 Ssh 协议有效）。
     pub(super) x11_forward: bool,
+    /// 代理选择（继承全局 / 强制直连 / 自定义）。
+    pub(super) proxy_choice: ProxyChoice,
+    /// 自定义代理参数（proxy_choice == Custom 时有效）。
+    pub(super) proxy_kind: ProxyKind,
+    pub(super) proxy_host: Entity<InputState>,
+    pub(super) proxy_port: Entity<InputState>,
+    pub(super) proxy_user: Entity<InputState>,
+    pub(super) proxy_password: Entity<InputState>,
     /// Some(id)＝编辑既有主机（保存时按该 id 原位替换）。
     /// 用 id 而非下标：表单开着时列表可能被后台整表替换，下标会指向别的行。
     pub(super) editing: Option<i64>,
@@ -290,6 +304,11 @@ impl RuTermApp {
         let saved_serial = saved_extras.serial.unwrap_or_default();
         let saved_ws = saved_extras.ws.unwrap_or_default();
         let saved_ssh = saved_extras.ssh.unwrap_or_default();
+        let saved_proxy = saved_extras.proxy.unwrap_or(ProxyChoice::Inherit);
+        let proxy_custom = match &saved_proxy {
+            ProxyChoice::Custom(cfg) => cfg.clone(),
+            _ => ProxyConfig::default(),
+        };
         let form = NewHostForm {
             protocol,
             name: cx.new(|cx| {
@@ -394,6 +413,28 @@ impl RuTermApp {
             section: FormSection::Session,
             serial_ports: crate::protocols::serial::available_ports(),
             x11_forward: saved_ssh.x11_forward,
+            proxy_choice: saved_proxy,
+            proxy_kind: proxy_custom.kind,
+            proxy_host: {
+                let value = proxy_custom.host.clone();
+                cx.new(|cx| InputState::new(window, cx).default_value(value))
+            },
+            proxy_port: {
+                let value = if proxy_custom.port == 0 {
+                    String::new()
+                } else {
+                    proxy_custom.port.to_string()
+                };
+                cx.new(|cx| InputState::new(window, cx).default_value(value))
+            },
+            proxy_user: {
+                let value = proxy_custom.username.clone();
+                cx.new(|cx| InputState::new(window, cx).default_value(value))
+            },
+            proxy_password: {
+                let value = proxy_custom.password.clone();
+                cx.new(|cx| InputState::new(window, cx).default_value(value))
+            },
             editing: edit_id,
             machine_id: existing
                 .as_ref()
@@ -491,6 +532,25 @@ impl RuTermApp {
             ssh: (protocol == ProtocolKind::Ssh).then_some(crate::sessions::SshParams {
                 x11_forward: form.x11_forward,
             }),
+            proxy: if protocol == ProtocolKind::Serial {
+                None
+            } else {
+                match form.proxy_choice {
+                    // 继承全局无需写库（缺字段即继承），避免留空记录。
+                    ProxyChoice::Inherit => None,
+                    ProxyChoice::Direct => Some(ProxyChoice::Direct),
+                    ProxyChoice::Custom(_) => {
+                        let proxy = ProxyConfig {
+                            kind: form.proxy_kind,
+                            host: form.proxy_host.read(cx).value().trim().to_string(),
+                            port: form.proxy_port.read(cx).value().trim().parse().unwrap_or(0),
+                            username: form.proxy_user.read(cx).value().trim().to_string(),
+                            password: form.proxy_password.read(cx).value().to_string(),
+                        };
+                        Some(ProxyChoice::Custom(proxy))
+                    }
+                }
+            },
         };
         let mut host = HostConfig {
             protocol,
@@ -1217,6 +1277,7 @@ impl RuTermApp {
             FormSection::Terminal => self.render_terminal_section(cx, form, pal),
             FormSection::Serial => self.render_serial_section(cx, form, pal),
             FormSection::Ws => self.render_ws_section(cx, form, pal),
+            FormSection::Proxy => self.render_proxy_section(cx, form, pal),
         }
     }
 
@@ -1765,6 +1826,88 @@ impl RuTermApp {
             .into_any_element()
     }
 
+    /// 代理分栏：选择继承全局 / 强制直连 / 自定义，自定义时填类型与地址。
+    fn render_proxy_section(
+        &self,
+        cx: &Context<Self>,
+        form: &NewHostForm,
+        pal: &Palette,
+    ) -> AnyElement {
+        // 顺序与下面的 pick 闭包一致：0=继承全局，1=强制直连，2=自定义。
+        let choice_labels: Vec<SharedString> = vec![
+            tr!(cx, "继承全局设置"),
+            tr!(cx, "强制直连"),
+            tr!(cx, "自定义代理"),
+        ];
+        let choice_selected = match form.proxy_choice {
+            ProxyChoice::Inherit => 0,
+            ProxyChoice::Direct => 1,
+            ProxyChoice::Custom(_) => 2,
+        };
+        let kind_labels: Vec<SharedString> = vec![tr!(cx, "SOCKS5"), tr!(cx, "HTTP CONNECT")];
+        let kind_selected = if form.proxy_kind == ProxyKind::Socks5 {
+            0
+        } else {
+            1
+        };
+
+        let mut column = v_flex()
+            .gap_3()
+            .child(section_header(
+                tr!(cx, "代理"),
+                tr!(
+                    cx,
+                    "让这台主机的连接经代理到达（RDP 经本地桥接，NLA 场景可能受限）"
+                ),
+                pal,
+            ))
+            .child(labeled_select(
+                cx,
+                "proxy-choice",
+                tr!(cx, "代理方式"),
+                choice_labels,
+                choice_selected,
+                move |index, form| {
+                    form.proxy_choice = match index {
+                        1 => ProxyChoice::Direct,
+                        2 => ProxyChoice::Custom(ProxyConfig::default()),
+                        _ => ProxyChoice::Inherit,
+                    };
+                },
+            ));
+
+        if matches!(form.proxy_choice, ProxyChoice::Custom(_)) {
+            column = column
+                .child(labeled_select(
+                    cx,
+                    "proxy-kind",
+                    tr!(cx, "代理类型"),
+                    kind_labels,
+                    kind_selected,
+                    move |index, form| {
+                        form.proxy_kind = if index == 0 {
+                            ProxyKind::Socks5
+                        } else {
+                            ProxyKind::Http
+                        };
+                    },
+                ))
+                .child(labeled_field(tr!(cx, "代理主机"), &form.proxy_host, pal))
+                .child(labeled_field(tr!(cx, "代理端口"), &form.proxy_port, pal))
+                .child(labeled_field(
+                    tr!(cx, "用户名（可选）"),
+                    &form.proxy_user,
+                    pal,
+                ))
+                .child(labeled_field(
+                    tr!(cx, "密码（可选）"),
+                    &form.proxy_password,
+                    pal,
+                ));
+        }
+        column.into_any_element()
+    }
+
     /// 分组偏好落库；加密库不可用时退回旧 settings.json。
     /// 把跳板机映射回填到主机列表。
     ///
@@ -1937,6 +2080,8 @@ fn estimated_section_height(protocol: ProtocolKind, auth: AuthMethod, section: F
         FormSection::Terminal => 1.8,
         FormSection::Serial => 4.8, // 串口下拉 + 三排串口参数
         FormSection::Ws => 3.6,     // 对端类型 + 说明 + 路径 + TLS
+        // 自定义时多出类型 + 四个字段，按最多情况估高；继承/直连时偏高无妨（内容可滚动）。
+        FormSection::Proxy => 6.8,
     };
     (HEAD + PAD + rows * ROW).max(140.0)
 }
@@ -1958,6 +2103,7 @@ fn section_label(cx: &Context<RuTermApp>, section: FormSection) -> SharedString 
         FormSection::Terminal => tr!(cx, "终端"),
         FormSection::Serial => tr!(cx, "串口"),
         FormSection::Ws => tr!(cx, "WebSocket"),
+        FormSection::Proxy => tr!(cx, "代理"),
     }
 }
 
@@ -2041,6 +2187,7 @@ fn section_has_custom(cx: &Context<RuTermApp>, form: &NewHostForm, section: Form
                 || form.ws_tls
                 || !form.ws_path.read(cx).value().trim().is_empty()
         }
+        FormSection::Proxy => !matches!(form.proxy_choice, ProxyChoice::Inherit),
     }
 }
 

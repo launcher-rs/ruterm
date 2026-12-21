@@ -410,6 +410,7 @@
 | 裸 TCP / WebSocket（MobaXterm 官方无此项；来自 issue 诉求，PuTTY "Raw" / websockify 场景） | 已完成（issue #3） | — |
 | SSH gateway（跳板机） | 已有（ProxyJump） | — |
 | SSH tunnels（端口转发） | 已有（-L / -R / -D） | — |
+| 出站代理（经 SOCKS5 / HTTP 代理连目标） | 已完成（全局 + 主机覆盖；SSH/Telnet/TCP/WS/VNC 注入隧道流，RDP 本地桥接受 NLA 限制） | — |
 | Passwords management + 主密码 | 已有（加密库 + argon2id） | — |
 | Multi-execution（多会话同发命令） | 已有（同步输入 / 命令广播） | — |
 | Macros（录制终端操作后回放） | 有键宏（触发键 → 多步文本），无**录制** | 观望：录制回放价值有限且误录风险高，键宏已覆盖主要场景 |

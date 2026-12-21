@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 pub mod keysym;
@@ -71,13 +70,8 @@ pub struct Config {
     pub domain: Option<String>,
     /// RDP 请求的桌面尺寸（远端会按这个分辨率建会话）。
     pub size: (u16, u16),
-}
-
-impl Config {
-    /// 状态栏 / 标签标题用的 `host:port`。
-    pub fn addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
-    }
+    /// 出站代理（None = 直连）。VNC 直接注入隧道流；RDP 经本地桥接转发。
+    pub proxy: Option<crate::sessions::ProxyConfig>,
 }
 
 /// 一次按键在两种协议下的编码。
@@ -203,19 +197,63 @@ pub struct Session {
 pub async fn connect(config: Config) -> Result<Session> {
     match config.protocol {
         Protocol::Vnc => connect_vnc(config).await,
-        Protocol::Rdp => rdp::connect(config).await,
+        Protocol::Rdp => {
+            // IronRDP 内部自行建 TCP 连接、不暴露注入流的接口，因此经代理时
+            // 在本机开一次性桥：让 IronRDP 连 127.0.0.1:<桥端口>，桥把这条连接的
+            // 字节经代理隧道转发到真实目标。SNI 会变成 127.0.0.1（本项目默认接受
+            // 自签/主机名不匹配证书，故 TLS 不受影响）；NLA 场景的 SPN 校验可能
+            // 受影响，属已知限制。桥只服务一条连接，会话结束即随之结束。
+            if let Some(proxy) = config.proxy.clone() {
+                let real_host = config.host.clone();
+                let real_port = config.port;
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .context("创建 RDP 代理桥监听失败")?;
+                let local_port = listener
+                    .local_addr()
+                    .context("读取 RDP 代理桥地址失败")?
+                    .port();
+                tokio::spawn(async move {
+                    let Ok((mut local, _)) = listener.accept().await else {
+                        return;
+                    };
+                    match crate::protocols::proxy::dial(
+                        &real_host,
+                        real_port,
+                        Some(&proxy),
+                        CONNECT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok(mut remote) => {
+                            let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                        }
+                        Err(error) => {
+                            log::warn!("RDP 代理桥连接 {real_host}:{real_port} 失败：{error:#}");
+                        }
+                    }
+                });
+                let mut config = config;
+                config.host = "127.0.0.1".to_string();
+                config.port = local_port;
+                config.proxy = None;
+                rdp::connect(config).await
+            } else {
+                rdp::connect(config).await
+            }
+        }
     }
 }
 
 /// VNC（RFB 3.8）：握手 → 起收发两个任务。
 async fn connect_vnc(config: Config) -> Result<Session> {
-    let mut stream = tokio::time::timeout(
+    let mut stream = crate::protocols::proxy::dial(
+        &config.host,
+        config.port,
+        config.proxy.as_ref(),
         CONNECT_TIMEOUT,
-        TcpStream::connect((config.host.as_str(), config.port)),
     )
-    .await
-    .context("连接超时")?
-    .with_context(|| format!("无法连接到 {}", config.addr()))?;
+    .await?;
     let _ = stream.set_nodelay(true);
 
     let init = tokio::time::timeout(

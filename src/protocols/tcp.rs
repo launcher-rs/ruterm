@@ -25,6 +25,7 @@ pub type TcpSession = crate::protocols::SessionHandle;
 pub fn start<C: AppContext>(
     host: String,
     port: u16,
+    proxy: Option<crate::sessions::ProxyConfig>,
     handles: rgpui_term::ExternalHandles,
     connect_timeout: Duration,
     log: Option<crate::session::SessionLog>,
@@ -57,6 +58,7 @@ pub fn start<C: AppContext>(
         let result = run(
             host,
             port,
+            proxy,
             feed,
             ui_rx,
             started_flag,
@@ -90,6 +92,7 @@ pub fn start<C: AppContext>(
 async fn run(
     host: String,
     port: u16,
+    proxy: Option<crate::sessions::ProxyConfig>,
     feed: crate::session::session_log::LoggingFeed,
     mut up_rx: mpsc::UnboundedReceiver<PtyBoundMessage>,
     started: Arc<AtomicBool>,
@@ -98,13 +101,8 @@ async fn run(
     ready: oneshot::Sender<()>,
 ) -> Result<()> {
     let address = format!("{host}:{port}");
-    let stream = tokio::time::timeout(
-        connect_timeout,
-        tokio::net::TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("连接超时（{} 秒）", connect_timeout.as_secs()))?
-    .with_context(|| format!("无法连接 {address}"))?;
+    let stream =
+        crate::protocols::proxy::dial(&host, port, proxy.as_ref(), connect_timeout).await?;
     // 交互会话按小包发送：Nagle 合并会把按键回显拖出可感知的延迟。
     let _ = stream.set_nodelay(true);
     started.store(true, Ordering::SeqCst);
@@ -210,6 +208,7 @@ mod tests {
         let task = tokio::spawn(run(
             "127.0.0.1".to_string(),
             port,
+            None,
             feed,
             up_rx,
             started.clone(),
@@ -265,6 +264,7 @@ mod tests {
         let task = tokio::spawn(run(
             "127.0.0.1".to_string(),
             port,
+            None,
             feed,
             up_fwd_rx,
             started.clone(),
@@ -304,6 +304,7 @@ mod tests {
             run(
                 "127.0.0.1".to_string(),
                 port,
+                None,
                 feed,
                 up_rx,
                 started.clone(),
@@ -344,6 +345,7 @@ mod tests {
         let task = tokio::spawn(run(
             "127.0.0.1".to_string(),
             port,
+            None,
             feed,
             up_rx,
             started.clone(),

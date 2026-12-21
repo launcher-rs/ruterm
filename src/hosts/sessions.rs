@@ -256,6 +256,99 @@ pub struct SshParams {
     pub x11_forward: bool,
 }
 
+/// 出站代理类型：让 RuTerm 自己的连接先经代理再连目标（与 -D 动态转发的方向相反）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyKind {
+    /// SOCKS5（RFC 1928），支持无认证与用户名 / 密码认证。
+    #[default]
+    Socks5,
+    /// HTTP CONNECT 隧道，支持 Basic 代理认证。
+    Http,
+}
+
+impl ProxyKind {
+    /// 表单下拉展示用中文标签键（调用方经 `tr!` 取当前语言文案）。
+    pub fn label(self) -> &'static str {
+        match self {
+            ProxyKind::Socks5 => "SOCKS5",
+            ProxyKind::Http => "HTTP CONNECT",
+        }
+    }
+
+    /// 默认端口：SOCKS5 用 1080，HTTP 代理用 8080。
+    pub fn default_port(self) -> u16 {
+        match self {
+            ProxyKind::Socks5 => 1080,
+            ProxyKind::Http => 8080,
+        }
+    }
+}
+
+/// 一个代理服务端的连接参数（全局与主机覆盖共用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub kind: ProxyKind,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+impl ProxyConfig {
+    /// 地址是否填写完整（host 非空且端口非 0）。
+    pub fn is_valid(&self) -> bool {
+        !self.host.trim().is_empty() && self.port != 0
+    }
+
+    /// 展示用 `host:port`。
+    pub fn addr(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// 主机级代理选择：继承全局 / 强制直连 / 自定义覆盖。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyChoice {
+    /// 跟随全局代理设置（默认）。
+    #[default]
+    Inherit,
+    /// 这台主机强制直连，忽略全局代理。
+    Direct,
+    /// 用这台主机自己的代理参数覆盖全局。
+    Custom(ProxyConfig),
+}
+
+/// 全局网络偏好（存 `settings.network`，JSON 字符串）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkPrefs {
+    /// 是否启用全局出站代理；关闭时所有连接直连（除非主机显式覆盖）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 全局代理参数。
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+}
+
+impl NetworkPrefs {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn from_json(text: &str) -> Self {
+        if text.is_empty() {
+            return Self::default();
+        }
+        serde_json::from_str(text).unwrap_or_default()
+    }
+}
+
 /// 每主机的协议附加参数。加密库 hosts 表结构固定，与 protocol / jump 一样
 /// 不进列，随 `settings.host_extras` 键（JSON：主机 id → 参数）持久化，
 /// 启动 / 开库后回填（`app::prefs::HostExtrasPrefs`）；降级模式存 settings.json。
@@ -270,6 +363,9 @@ pub struct HostExtras {
     /// SSH 参数（仅 Ssh 协议有意义）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshParams>,
+    /// 代理选择（对所有 TCP 类协议有意义；串口无代理概念，保留但不生效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyChoice>,
 }
 
 impl HostExtras {
@@ -293,12 +389,18 @@ impl HostExtras {
             } else {
                 None
             },
+            // 串口没有代理概念；其余协议保留代理选择。
+            proxy: if protocol == ProtocolKind::Serial {
+                None
+            } else {
+                self.proxy.clone()
+            },
         }
     }
 
     /// 是否没有任何参数（没有就不写键，settings 里不留空记录）。
     pub fn is_empty(&self) -> bool {
-        self.serial.is_none() && self.ws.is_none() && self.ssh.is_none()
+        self.serial.is_none() && self.ws.is_none() && self.ssh.is_none() && self.proxy.is_none()
     }
 }
 
@@ -459,6 +561,9 @@ pub struct Settings {
     /// 检查更新偏好（镜像开关 + 自定义镜像前缀，序列化成 JSON 字符串）。
     #[serde(default)]
     pub update: String,
+    /// 全局网络偏好（出站代理开关 + 参数，序列化成 JSON 字符串）。
+    #[serde(default)]
+    pub network: String,
     /// 是否启用系统托盘；缺省关闭（关窗即退出）。
     #[serde(default)]
     pub tray: bool,
@@ -634,6 +739,12 @@ impl SessionStore {
     pub fn save_update(&self, json: &str) {
         let json = json.to_string();
         self.update_settings(|settings| settings.update = json);
+    }
+
+    /// 降级模式（无加密库）下保存全局网络偏好（出站代理）。
+    pub fn save_network(&self, json: &str) {
+        let json = json.to_string();
+        self.update_settings(|settings| settings.network = json);
     }
 
     /// 降级模式（无加密库）下保存本机文件页偏好。
@@ -938,7 +1049,7 @@ mod tests {
                 tls: true,
                 mode: WsMode::Ttyd,
             }),
-            ssh: None,
+            ..Default::default()
         };
         // 改成 SSH 后串口参数不再有意义：relevant_to 只保留对应协议那份。
         assert_eq!(

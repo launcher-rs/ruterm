@@ -55,6 +55,10 @@ const DOCS: &[DocEntry] = &[
         title: "SSH X11 转发指南",
         source: include_str!("../../docs/ssh-x11-forwarding.md"),
     },
+    DocEntry {
+        title: "出站代理与服务器配置",
+        source: include_str!("../../docs/outbound-proxy.md"),
+    },
 ];
 
 /// 文档窗口根视图。

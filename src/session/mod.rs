@@ -305,8 +305,10 @@ pub fn error_summary(error: &anyhow::Error) -> String {
 /// `vault` 用于加密库内的 known_hosts 校验；None 时回退旧文件（降级模式）。
 /// `connect_timeout` 覆盖"建连 → 认证 → 开 shell"整个阶段。
 /// `log` 是会话日志（None = 设置里未开启，纯转发）。
+#[allow(clippy::too_many_arguments)]
 pub fn start<C: AppContext>(
     target: SshTarget,
+    proxy: Option<crate::sessions::ProxyConfig>,
     handles: ExternalHandles,
     vault: Option<Arc<crate::vault::Vault>>,
     connect_timeout: Duration,
@@ -337,6 +339,7 @@ pub fn start<C: AppContext>(
     let join = rgpui::tokio::Tokio::spawn_result(cx, async move {
         let result = run(
             target,
+            proxy,
             feed,
             ui_rx,
             info_tx,
@@ -378,6 +381,7 @@ pub fn start<C: AppContext>(
 #[allow(clippy::too_many_arguments)]
 async fn run(
     target: SshTarget,
+    proxy: Option<crate::sessions::ProxyConfig>,
     feed: session_log::LoggingFeed,
     ui_rx: mpsc::UnboundedReceiver<PtyBoundMessage>,
     info_tx: mpsc::UnboundedSender<RemoteInfo>,
@@ -517,9 +521,20 @@ async fn run(
                 nodes[index - 1].addr()
             };
             let mut handle = match hops.last_mut() {
-                None => russh::client::connect(config, (node.host.as_str(), node.port), handler)
-                    .await
-                    .with_context(|| format!("无法连接 {}", node.addr()))?,
+                None => {
+                    // 第一跳是唯一的网络出站点：经代理（若配置）建隧道流，再交给
+                    // russh 在流上握手。后续跳走 direct-tcpip 通道，不再经代理。
+                    let stream = crate::protocols::proxy::dial(
+                        &node.host,
+                        node.port,
+                        proxy.as_ref(),
+                        connect_timeout,
+                    )
+                    .await?;
+                    russh::client::connect_stream(config, stream, handler)
+                        .await
+                        .with_context(|| format!("无法连接 {}", node.addr()))?
+                }
                 Some((previous, previous_side)) => {
                     // 用上一跳的 connected 地址（跳板机视角）开 direct-tcpip，
                     // 目标 SSH 字节流全部跑在这条通道里。

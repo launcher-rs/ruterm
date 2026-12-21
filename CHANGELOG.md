@@ -10,6 +10,7 @@
 
 ### 新增
 
+- **出站代理（全局 + 主机覆盖）**：让 RuTerm 自己的连接先经 SOCKS5 / HTTP CONNECT 代理再连目标，用于「目标主机只有经代理才能到达」的场景。设置 → 网络里配置全局代理（开关 + 类型 + 地址 + 认证，SOCKS5 支持用户名密码、HTTP 用 Basic）；主机表单新增「代理」分栏，可选继承全局 / 强制直连 / 自定义覆盖。SSH、Telnet、裸 TCP、WebSocket、VNC 直接把隧道流交给协议栈，RDP 经本机一次性桥接转发（SNI 变为 127.0.0.1，NLA 场景可能受限、不支持自动重连）。跳板机链只有第一跳经代理，后续跳走 direct-tcpip。详见内置文档《出站代理与服务器配置》。
 - **SSH X11 转发**：SSH 主机表单新增「X11 转发」开关（默认关）。开启后连接时向服务端发 `x11-req`，远端图形程序的窗口经 SSH 加密通道转发到本机 X server（默认 `127.0.0.1:6000`，可用 `RUTERM_X11_DISPLAY` 覆盖为 `host:port` 或 `:N`）。跳板机节点不转发，只对最终目标生效。Windows 需自装 VcXsrv / Xming 并以 `-ac` 启动——RuTerm 只转发、不内置 X server。内置《SSH X11 转发指南》文档（帮助 → 文档）。
 - 远程桌面（RDP / VNC）连接失败时，卡片按错误类型直接给出**服务端修复建议**：连接被拒绝提示确认 3389 / 5900 监听、RC4 协商失败与 TLS 握手被重置提示 `sudo adduser xrdp ssl-cert && sudo systemctl restart xrdp`，命令可一键复制。没有高置信度匹配时只显示原始错误链，不用可能误导的建议淹没真实原因；配合「查看排障文档」按钮形成从快速修复到完整指南的闭环。
 - 新增三种连接方式（[issue #3](https://github.com/launcher-rs/ruterm/issues/3)，对齐 MobaXterm 的会话能力）：

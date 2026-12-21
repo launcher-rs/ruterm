@@ -41,6 +41,15 @@ impl RuTermApp {
         self.auth_gate.ready() && self.vault.is_some() && !self.vault_maintenance
     }
 
+    /// 解析一次连接最终使用的出站代理：主机覆盖 > 全局 > 直连。
+    /// 各协议 start 方法在建连前调用；重连时会重新解析，因此无需进 Resume 快照。
+    fn proxy_for(&self, source: Option<&HostConfig>) -> Option<crate::sessions::ProxyConfig> {
+        crate::protocols::proxy::resolve(
+            source.and_then(|host| host.extras.proxy.as_ref()),
+            &self.network_prefs,
+        )
+    }
+
     /// 会话日志开关打开时，为本次会话新建落盘文件；关闭或打开失败返回 None
     /// （协议层拿到 None 就是纯转发，不影响建连）。重连是新会话，另起新文件。
     /// 只服务远程终端会话（SSH / Telnet / TCP / WS / 串口）；本地终端不落日志。
@@ -558,6 +567,7 @@ impl RuTermApp {
             commands,
         } = crate::session::start(
             target,
+            self.proxy_for(host.as_ref()),
             handles,
             self.vault.clone(),
             Duration::from_secs(self.session_prefs.connect_timeout),
@@ -832,9 +842,11 @@ impl RuTermApp {
             port,
             source: source.clone(),
         };
+        let proxy = self.proxy_for(source.as_ref());
         let handle = crate::protocols::telnet::start(
             host,
             port,
+            proxy,
             handles,
             Duration::from_secs(self.session_prefs.connect_timeout),
             self.open_session_log("Telnet", &addr),
@@ -910,9 +922,11 @@ impl RuTermApp {
             port,
             source: source.clone(),
         };
+        let proxy = self.proxy_for(source.as_ref());
         let handle = crate::protocols::tcp::start(
             host,
             port,
+            proxy,
             handles,
             Duration::from_secs(self.session_prefs.connect_timeout),
             self.open_session_log("TCP", &addr),
@@ -999,10 +1013,12 @@ impl RuTermApp {
             mode: params.mode,
             source: source.clone(),
         };
+        let proxy = self.proxy_for(source.as_ref());
         let handle = crate::protocols::ws::start(
             url.clone(),
             params.mode,
             fallback,
+            proxy,
             handles,
             Duration::from_secs(self.session_prefs.connect_timeout),
             self.open_session_log("WS", &url),

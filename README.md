@@ -19,6 +19,7 @@ Rust 编写的桌面远程连接工具：SSH 终端、本地 Shell、SFTP 文件
 - **SFTP 文件管理**：双栏浏览本机与远端目录，支持上传、下载、拖放、新建、重命名、删除；上传先写同目录暂存文件，校验完成后再提交，下载半途失败不会留下残缺文件。连续下载多个文件不必反复挑位置——行右键「下载」直接落到上次的保存目录（同名自动加序号，完成提示写全路径），要换目录用「下载到…（换目录）」。
 - **文件面板跟随终端目录**：面板底栏的「定位」一次跳到终端当前目录、「跟随」则持续跟。连上 bash / zsh 会话时会自动追加一条提示符钩子，用 OSC 7 上报 `$PWD`（保留你原有的 `PROMPT_COMMAND`，可在「设置 → 终端」关闭）；探测不到 shell 时退回识别命令行的 `cd`。两条线索都要经 SFTP 确认确实是目录才动面板，按钮提示会显示当前识别到的路径。
 - **端口转发与跳板机**：本地 `-L`、远程 `-R`、动态 SOCKS5 `-D`；跳板机经 `direct-tcpip` 逐跳连接，逐跳校验主机指纹。
+- **出站代理**：让 RuTerm 自己的连接先经 SOCKS5 / HTTP CONNECT 代理再到目标，用于只有经代理才能到达的主机；「设置 → 网络」配全局代理，主机表单「代理」分栏可继承 / 强制直连 / 自定义覆盖。SSH / Telnet / TCP / WS / VNC 直连隧道流，RDP 经本地桥接（详见[出站代理指南](docs/outbound-proxy.md)）。注意这与 `-D` 动态转发方向相反：`-D` 是让别人经 RuTerm 出去，出站代理是 RuTerm 自己经代理出去。
 - **远程桌面**：RDP（IronRDP）与 VNC（RFB），支持剪贴板文本同步、拖放上传、动态分辨率（RDP）、失焦自动释放按键。RDP 同时协商 TLS 与 CredSSP，既能连开启 NLA 的 Windows，也能连未启用 NLA 的 Ubuntu / xrdp。
 - **终端查找、键宏与命令片段**：`Ctrl+F` 查找含回滚历史；键宏可把组合键映射为多步文本（每步可带延迟）；命令片段库内置约 200 条 Windows、Linux / Unix 与 Docker 常用命令，平台作一级分类，系统信息 / 软件包 / 环境搭建 / 进程 / 服务 / 用户与权限 / 网络 / 文件与压缩 / 文本与日志 / 定时任务 / 容器 / 维护作二级分组，默认展示当前会话的平台、也可一键切换查看其它平台，还可保存自己的单行命令，一键插入或执行到当前会话。常见开发环境（build-essential、常用命令行工具、Node.js、Rust、Docker、Homebrew、WSL 等）与难记的一行命令都收在其中；版本差异导致命令不可用时，提示里会给出替代做法（如没有 systemd 改用 `service`、没有 `ss` 改用 `netstat`、非 Debian 系改用 `dnf` / `pacman`），并收录了对应的兼容命令。右侧竖排导航轨的「命令片段」按钮（或 `Ctrl+Shift+S`）开关片段面板：面板分「我的片段 / 内置命令」两页，内置页默认对齐当前会话平台、也可切换其它平台，两页都可搜索、单击插入、▶ 执行；我的片段底部可「导入… / 导出…」JSON（按名称与命令去重，方便分享或迁移），右键可编辑或删除，新建 / 编辑直接在面板内联完成；内置命令右键可存为我的片段。
 - **输入即补全**：在终端里敲命令时自动弹出候选浮层，按正在输入的那个词在命令行里的位置给候选——命令位整库搜索（片段名称、命令与备注都算，敲「磁盘」能找到 `df -h`），参数位只接得上前文的写法（`git re` → `git remote add …`、`sudo apt up` → `sudo apt update …`、`git -` → 该命令用过的 `-m` / `--amend`），对不上的参数不提示（`cd find` 不会冒出 `find` 命令，Tab 交给 shell 自己的路径补全）。内置命令只提示当前会话所属平台的（Linux SSH 里不会冒出 PowerShell / 注册表命令，识别不出平台时只提示 Docker 等通用命令）；**执行过的命令也是候选**——`git commit -m "fix login crash"` 跑过一次后，下次只敲 `git commit`、甚至只敲参数里的 `login`，都能把上次那条整条捞回来（浮层标「历史」，按最近使用排最前，`Tab` 一次补齐整条，已经存成片段或内置命令的同一条不会重复出现）；`↑↓` 选择、`Tab` / `Enter` 补全、`Esc` 关闭。补全只替换正在输入的那个词，不执行命令，再按一次回车才运行。嫌它碍事时，去「终端 → 输入提示」选「关闭输入提示」（勾会跟着走），要回来选「输入时弹出候选」；「设置 → 终端」的复选框同步的是同一项。
@@ -109,6 +110,7 @@ vendor/               少量上游依赖的本地修补版本（保留原许可�
 - 设计说明与路线图：[`docs/design-roadmap.md`](docs/design-roadmap.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)
 - 各版本变化：[`CHANGELOG.md`](CHANGELOG.md)
 - 协议服务端配置与连接参数：[`docs/remote-protocols.md`](docs/remote-protocols.md)
+- 出站代理：[`docs/outbound-proxy.md`](docs/outbound-proxy.md)
 - 测试与复现：[`docs/testing-protocols.md`](docs/testing-protocols.md)、[`docs/docker-protocol-lab.md`](docs/docker-protocol-lab.md)、[`docs/docker-xrdp-repro.md`](docs/docker-xrdp-repro.md)
 - 排障指南：[`docs/rdp-troubleshooting.md`](docs/rdp-troubleshooting.md)、[`docs/vnc-troubleshooting.md`](docs/vnc-troubleshooting.md)
 
