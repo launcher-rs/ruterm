@@ -214,7 +214,11 @@ pub async fn connect(config: Config) -> Result<Session> {
                     .context("读取 RDP 代理桥地址失败")?
                     .port();
                 tokio::spawn(async move {
-                    let Ok((mut local, _)) = listener.accept().await else {
+                    // 若 rdp::connect 在建连前就失败，没人会连这个桥端口；给 accept
+                    // 加上与建连相同的超时，避免桥任务与监听端口永久泄漏。
+                    let Ok(Ok((mut local, _))) =
+                        tokio::time::timeout(CONNECT_TIMEOUT, listener.accept()).await
+                    else {
                         return;
                     };
                     match crate::protocols::proxy::dial(
