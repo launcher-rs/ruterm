@@ -16,26 +16,67 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::sessions::{NetworkPrefs, ProxyChoice, ProxyConfig, ProxyKind, ProxyProfile};
+use crate::sessions::{NetworkPrefs, ProxyChoice, ProxyConfig, ProxyKind};
 
 /// 解析一台主机最终使用的代理：主机选择 > 默认代理 > 直连。
 ///
 /// - `ProxyChoice::Direct`：这台主机强制直连，忽略默认代理。
 /// - `ProxyChoice::Profile(id)`：使用代理管理器里对应档案（无需检查默认开关）。
 /// - `ProxyChoice::Custom(cfg)`：旧版内联配置（兼容旧数据）。
-/// - `ProxyChoice::Inherit`：跟随默认代理，且档案参数有效才启用。
+/// - `ProxyChoice::Inherit`：跟随默认代理。
+///
+/// 宽松版：档案缺失 / 参数无效时返回 `None`（退化为直连）。
+///
+/// 仅供单测断言旧行为；连接路径一律用 [`resolve_checked`]，
+/// 避免配置损坏时悄无声息地裸连目标。
+#[cfg(test)]
 pub fn resolve(choice: Option<&ProxyChoice>, global: &NetworkPrefs) -> Option<ProxyConfig> {
+    resolve_checked(choice, global).ok().flatten()
+}
+
+/// 严格版解析：代理选择指向缺失 / 不完整的配置时返回错误，绝不静默降级为直连。
+pub fn resolve_checked(
+    choice: Option<&ProxyChoice>,
+    global: &NetworkPrefs,
+) -> Result<Option<ProxyConfig>> {
     match choice {
-        Some(ProxyChoice::Direct) => None,
-        Some(ProxyChoice::Profile(id)) => global
-            .profile(*id)
-            .filter(|profile| profile.is_valid())
-            .map(ProxyProfile::config),
-        Some(ProxyChoice::Custom(cfg)) => Some(cfg.clone()).filter(|cfg| cfg.is_valid()),
-        Some(ProxyChoice::Inherit) | None => global
-            .default_profile()
-            .map(ProxyProfile::config)
-            .filter(|cfg| cfg.is_valid()),
+        Some(ProxyChoice::Direct) => Ok(None),
+        Some(ProxyChoice::Profile(id)) => {
+            let Some(profile) = global.profile(*id) else {
+                bail!("所选代理档案已不存在，请到「设置 → 网络」重新选择");
+            };
+            if !profile.is_valid() {
+                bail!(
+                    "代理「{}」配置不完整（缺少主机或端口），请到设置中修正",
+                    profile.display_name()
+                );
+            }
+            Ok(Some(profile.config()))
+        }
+        Some(ProxyChoice::Custom(cfg)) => {
+            if !cfg.is_valid() {
+                bail!(
+                    "主机自定义代理「{}」配置不完整（缺少主机或端口）",
+                    cfg.addr()
+                );
+            }
+            Ok(Some(cfg.clone()))
+        }
+        Some(ProxyChoice::Inherit) | None => match global.default_proxy {
+            None => Ok(None),
+            Some(id) => {
+                let Some(profile) = global.profile(id) else {
+                    bail!("默认代理（id={id}）已不存在，请到「设置 → 网络」重新选择默认代理");
+                };
+                if !profile.is_valid() {
+                    bail!(
+                        "默认代理「{}」配置不完整（缺少主机或端口），请到设置中修正",
+                        profile.display_name()
+                    );
+                }
+                Ok(Some(profile.config()))
+            }
+        },
     }
 }
 
@@ -291,7 +332,7 @@ fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::ProxyConfig;
+    use crate::sessions::{ProxyConfig, ProxyProfile};
 
     fn cfg(kind: ProxyKind, host: &str, port: u16) -> ProxyConfig {
         ProxyConfig {
@@ -378,18 +419,94 @@ mod tests {
     }
 
     #[test]
+    fn resolve_checked_reports_broken_config_instead_of_direct() {
+        let global = prefs_with(
+            Some(profile(1, ProxyKind::Socks5, "global.example", 1080)),
+            vec![profile(2, ProxyKind::Http, "other.example", 8080)],
+        );
+        // 正常路径没有错误。
+        assert!(
+            resolve_checked(Some(&ProxyChoice::Direct), &global)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_checked(Some(&ProxyChoice::Profile(2)), &global)
+                .unwrap()
+                .is_some()
+        );
+        assert!(resolve_checked(None, &global).unwrap().is_some());
+        // 指向不存在的档案：报错，不能静默直连。
+        let err = resolve_checked(Some(&ProxyChoice::Profile(99)), &global).unwrap_err();
+        assert!(format!("{err:#}").contains("已不存在"), "{err:#}");
+        // 档案参数不完整：报错并点名档案。
+        let broken = prefs_with(
+            Some(profile(1, ProxyKind::Socks5, "", 0)),
+            vec![profile(2, ProxyKind::Http, "ok.example", 0)],
+        );
+        let err = resolve_checked(Some(&ProxyChoice::Profile(2)), &broken).unwrap_err();
+        assert!(format!("{err:#}").contains("配置不完整"), "{err:#}");
+        let err = resolve_checked(None, &broken).unwrap_err();
+        assert!(format!("{err:#}").contains("默认代理"), "{err:#}");
+        // 没有默认代理是明确的直连，不是错误。
+        assert!(
+            resolve_checked(None, &NetworkPrefs::default())
+                .unwrap()
+                .is_none()
+        );
+        // 默认代理 id 悬空也要报错。
+        let dangling = NetworkPrefs::new(Some(7), Vec::new());
+        let err = resolve_checked(None, &dangling).unwrap_err();
+        assert!(format!("{err:#}").contains("已不存在"), "{err:#}");
+    }
+
+    #[test]
+    fn network_json_never_contains_proxy_password() {
+        let mut prefs = prefs_with(
+            Some(profile(1, ProxyKind::Socks5, "global.example", 1080)),
+            vec![profile(2, ProxyKind::Http, "other.example", 8080)],
+        );
+        prefs
+            .proxies
+            .iter_mut()
+            .find(|p| p.id == 1)
+            .unwrap()
+            .password = "top-secret".into();
+        let json = prefs.to_json();
+        assert!(
+            !json.contains("top-secret"),
+            "落盘 JSON 不应含明文密码：{json}"
+        );
+        // 密码单独保存，加载后能完整回填到内存。
+        let secrets = prefs.password_map();
+        assert_eq!(secrets.get(&1).map(String::as_str), Some("top-secret"));
+        assert!(!secrets.contains_key(&2), "空密码不进密文表");
+        let mut restored = NetworkPrefs::from_json(&json);
+        assert!(restored.proxies.iter().all(|p| p.password.is_empty()));
+        restored.apply_passwords(&secrets);
+        assert_eq!(restored, prefs);
+    }
+
+    #[test]
     fn legacy_network_prefs_migrates_to_profile() {
         let legacy = r#"{"enabled":true,"proxy":{"kind":"http","host":"legacy.example","port":3128,"username":"u","password":"p"}}"#;
         let prefs = NetworkPrefs::from_json(legacy);
         assert_eq!(prefs.proxies.len(), 1);
         assert_eq!(prefs.proxies[0].id, 1);
         assert_eq!(prefs.default_proxy, Some(1));
+        // 迁移出的档案名不写死界面语言：留空后显示为地址。
+        assert_eq!(prefs.proxies[0].display_name(), "legacy.example:3128");
         assert_eq!(resolve(None, &prefs).unwrap().addr(), "legacy.example:3128");
-        // 重新序列化后不再写出旧字段。
+        // 重新序列化后不再写出旧字段，且旧版明文密码被剥离（改走加密密文表）。
         let json = prefs.to_json();
         assert!(!json.contains("\"enabled\""));
         assert!(!json.contains("\"proxy\""));
-        let roundtrip = NetworkPrefs::from_json(&json);
+        assert!(
+            !json.contains("\"p\""),
+            "落盘 JSON 不应保留旧版明文密码：{json}"
+        );
+        let mut roundtrip = NetworkPrefs::from_json(&json);
+        roundtrip.apply_passwords(&prefs.password_map());
         assert_eq!(roundtrip, prefs);
 
         let off = NetworkPrefs::from_json(

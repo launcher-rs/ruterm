@@ -414,6 +414,38 @@ impl RuTermApp {
         cx.notify();
     }
 
+    /// 该机器名下是否挂着串口端点（串口是本机设备，不与其他协议共享机器实体）。
+    fn machine_has_serial(&self, machine_id: i64) -> bool {
+        if machine_id == 0 {
+            return false;
+        }
+        let members = self.machines.members_of(machine_id);
+        self.hosts
+            .iter()
+            .any(|host| members.contains(&host.id) && host.protocol == ProtocolKind::Serial)
+    }
+
+    /// 当前表单保存后是否会并入既有机器（新增端点）；串口 / 串口机器一律另起机器。
+    fn form_attaches_machine(&self, form: &NewHostForm) -> bool {
+        form.editing.is_none()
+            && form.protocol != ProtocolKind::Serial
+            && form.machine_id != 0
+            && !form.machine_members.is_empty()
+            && !self.machine_has_serial(form.machine_id)
+    }
+
+    /// Esc（HostForm 上下文）：等同取消按钮，关闭表单。
+    pub(super) fn close_host_form_action(
+        &mut self,
+        _: &crate::CloseHostForm,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.new_host.is_some() {
+            self.cancel_form(cx);
+        }
+    }
+
     /// 关闭新建表单（不保存）。
     pub(super) fn cancel_form(&mut self, cx: &mut Context<Self>) {
         self.new_host = None;
@@ -428,8 +460,19 @@ impl RuTermApp {
         };
         let editing = form.editing;
         let protocol = form.protocol;
+        // 新端点归属的机器：串口是本机设备，永不并入远端机器；从串口机器切到别的协议
+        // 同样另起新机器。编辑既有端点沿用原归属（编辑不会跨协议）。
+        let machine_id = if editing.is_some() {
+            form.machine_id
+        } else if protocol == ProtocolKind::Serial
+            || (form.machine_id != 0 && self.machine_has_serial(form.machine_id))
+        {
+            0
+        } else {
+            form.machine_id
+        };
         // 在既有机器上新增协议端点（编辑中点未配置协议 tab 进入，尚未入库）。
-        let adding_to_machine = editing.is_none() && form.machine_id != 0;
+        let adding_to_machine = editing.is_none() && machine_id != 0;
         // 只有 SSH 使用认证材料：Telnet / 桌面协议一律归零，
         // 避免把旧 SSH 主机的私钥配置带到别的会话里。
         let auth = if protocol == ProtocolKind::Ssh {
@@ -511,7 +554,7 @@ impl RuTermApp {
         let mut host = HostConfig {
             protocol,
             id: 0,
-            machine_id: form.machine_id,
+            machine_id,
             name: form.name.read(cx).value().trim().to_string(),
             host: host_raw.clone(),
             port,
@@ -928,8 +971,7 @@ impl RuTermApp {
         };
         let editing = form.editing.is_some();
         // 在既有机器上新增协议端点：保存后并入同一台机器，不覆盖原端点。
-        let adding_to_machine =
-            !editing && form.machine_id != 0 && !form.machine_members.is_empty();
+        let adding_to_machine = self.form_attaches_machine(form);
         let viewport = window.viewport_size();
         // 顶部留白固定、高度随分栏内容伸缩：切换协议 / 分栏时标签栏与导航不上下跳动，
         // 只从底部伸缩（WindTerm 新建会话窗口同样是左上锚定的固定外框）。
@@ -958,6 +1000,8 @@ impl RuTermApp {
             .child(
                 v_flex()
                     .id("host-form")
+                    .key_context("HostForm")
+                    .on_action(cx.listener(Self::close_host_form_action))
                     .w(dialog_width)
                     .max_h(max_height)
                     .rounded(px(10.0))
@@ -1144,14 +1188,27 @@ impl RuTermApp {
             .filter_map(|id| self.hosts.iter().find(|host| host.id == *id))
             .map(|host| host.protocol)
             .collect();
+        // 同一协议在一台机器上有多个端点时，点击该协议标签会在它们之间轮换。
+        let has_same_protocol_multi = OPTIONS.iter().any(|option| {
+            form.machine_members
+                .iter()
+                .filter_map(|id| self.hosts.iter().find(|host| host.id == *id))
+                .filter(|host| host.protocol == *option)
+                .count()
+                > 1
+        });
         // 编辑既有端点时给一句操作提示：已配置的协议可点击切换，未配置的可点击新增。
         let tab_hint: Option<SharedString> = if form.editing.is_some() {
             Some(if form.machine_members.len() > 1 {
-                tr!(cx, "点其它协议：已配置则切换，未配置则新增")
+                if has_same_protocol_multi {
+                    tr!(cx, "点已配置协议切换（同协议多条会轮换），未配置则新增")
+                } else {
+                    tr!(cx, "点其它协议：已配置则切换，未配置则新增")
+                }
             } else {
                 tr!(cx, "点其它协议可为这台机器新增连接")
             })
-        } else if form.machine_id != 0 && !form.machine_members.is_empty() {
+        } else if self.form_attaches_machine(form) {
             Some(tr!(cx, "正在为这台机器新增协议连接"))
         } else {
             None
@@ -1235,17 +1292,37 @@ impl RuTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 先找机器上是否已有该协议的其它端点（凭 id 查找，避免持有 self 的可变借用）。
-        let target_endpoint = {
+        // 先取当前协议 / 正在编辑的端点 / 机器成员（凭 id 查找，避免持有 self 的可变借用）。
+        let (current_protocol, current_editing, members) = {
             let Some(form) = self.new_host.as_ref() else {
                 return;
             };
-            if form.protocol == option {
-                return;
-            }
-            form.machine_members
+            (form.protocol, form.editing, form.machine_members.clone())
+        };
+        let target_endpoint = if option == current_protocol {
+            // 点当前协议标签：同协议有多个端点时按成员顺序轮换到下一个。
+            let same: Vec<HostConfig> = members
                 .iter()
-                .filter(|id| Some(**id) != form.editing)
+                .filter_map(|id| {
+                    self.hosts
+                        .iter()
+                        .find(|host| host.id == *id && host.protocol == option)
+                        .cloned()
+                })
+                .collect();
+            if same.len() > 1 {
+                let index = same
+                    .iter()
+                    .position(|host| Some(host.id) == current_editing)
+                    .unwrap_or(same.len() - 1);
+                Some(same[(index + 1) % same.len()].clone())
+            } else {
+                None
+            }
+        } else {
+            members
+                .iter()
+                .filter(|id| Some(**id) != current_editing)
                 .find_map(|id| {
                     self.hosts
                         .iter()
@@ -1254,30 +1331,20 @@ impl RuTermApp {
                 })
         };
         if let Some(mut host) = target_endpoint {
-            // 旧版内联代理：并入代理管理器后再载入表单。
-            if let ProxyChoice::Custom(config) =
-                host.extras.proxy.clone().unwrap_or(ProxyChoice::Inherit)
-            {
-                let name_hint = if host.name.trim().is_empty() {
-                    host.host.clone()
-                } else {
-                    host.name.clone()
-                };
-                let id = self.ensure_proxy_profile(&name_hint, &config, cx);
-                host.extras.proxy = Some(ProxyChoice::Profile(id));
-            }
+            // 旧版内联代理并入代理管理器；悬空引用回退为跟随默认。
+            self.prepare_form_proxy(&mut host, cx);
             if let Some(form) = self.new_host.as_mut() {
                 load_host_into_form(form, &host, window, cx);
                 cx.notify();
             }
             return;
         }
+        if option == current_protocol {
+            return;
+        }
         let Some(form) = self.new_host.as_mut() else {
             return;
         };
-        if form.protocol == option {
-            return;
-        }
         // 编辑既有端点时点到未配置协议：为这台机器新增端点（保存时并入同一台机器），
         // 不覆盖正在编辑的既有端点——单端点机器同样走新增，协议转换通过删除后重建完成。
         if form.editing.is_some() {
@@ -1360,6 +1427,26 @@ impl RuTermApp {
             form.section = FormSection::Session;
         }
         cx.notify();
+    }
+
+    /// 把待载入表单的端点代理选择规范化：旧版内联配置并入代理管理器；指向已删除
+    /// 档案的悬空引用清回「跟随默认」，避免载入后预览与保存结果不一致。
+    pub(super) fn prepare_form_proxy(&mut self, host: &mut HostConfig, cx: &mut Context<Self>) {
+        match host.extras.proxy.clone().unwrap_or(ProxyChoice::Inherit) {
+            ProxyChoice::Custom(config) => {
+                let name_hint = if host.name.trim().is_empty() {
+                    host.host.clone()
+                } else {
+                    host.name.clone()
+                };
+                let id = self.ensure_proxy_profile(&name_hint, &config, cx);
+                host.extras.proxy = Some(ProxyChoice::Profile(id));
+            }
+            ProxyChoice::Profile(id) if self.network_prefs.profile(id).is_none() => {
+                host.extras.proxy = None;
+            }
+            _ => {}
+        }
     }
 
     /// 左侧分栏导航：只列出当前协议可见的分栏，非默认配置带一个强调色圆点。
@@ -2150,17 +2237,21 @@ impl RuTermApp {
             },
             None => Some(form.proxy_choice.clone()),
         };
+        let default_proxy_name = || {
+            self.network_prefs
+                .default_profile()
+                .map(|profile| SharedString::from(profile.display_name()))
+        };
         let proxy_name: Option<SharedString> = match effective {
             Some(ProxyChoice::Direct) => None,
+            // 档案已被删除：保存时会回退为跟随默认，预览同样按跟随默认展示。
             Some(ProxyChoice::Profile(id)) => self
                 .network_prefs
                 .profile(id)
-                .map(|profile| SharedString::from(profile.display_name())),
+                .map(|profile| SharedString::from(profile.display_name()))
+                .or_else(default_proxy_name),
             Some(ProxyChoice::Custom(cfg)) => Some(tr!(cx, "自定义 {addr}", addr = cfg.addr())),
-            Some(ProxyChoice::Inherit) | None => self
-                .network_prefs
-                .default_profile()
-                .map(|profile| SharedString::from(profile.display_name())),
+            Some(ProxyChoice::Inherit) | None => default_proxy_name(),
         };
         let mut route = tr!(cx, "本机").to_string();
         if let Some(name) = proxy_name {

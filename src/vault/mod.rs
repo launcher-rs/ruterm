@@ -57,6 +57,12 @@ const KEYRING_ACCOUNT: &str = "vault-key";
 /// 私钥本身按字段加密（与密码列同一套 AES-GCM），放在设置行里不降低保护强度。
 pub const HOST_KEYS_SETTING: &str = "host_keys";
 
+/// 代理管理器里各档案密码的存储位：settings 表里的一行 JSON（档案 id → 字段加密的密码）。
+///
+/// 与 [`HOST_KEYS_SETTING`] 同一套路：代理密码绝不随 `settings.network` 明文落盘，
+/// 单独加密存这里；降级模式（无加密库）不持久化密码。
+pub const PROXY_SECRETS_SETTING: &str = "proxy_secrets";
+
 /// 新版单文件库：三张表全部由 toasty 建模，启动时 `push_schema` 幂等建表。
 mod schema {
     use toasty::Model;
@@ -653,6 +659,51 @@ impl Vault {
         .await
     }
 
+    /// 读取代理管理器各档案的密码（档案 id → 明文，仅进程内存）。
+    ///
+    /// 单条解密失败只跳过该条（记日志）：一条坏密文不该拖垮全部网络配置。
+    pub async fn load_proxy_secrets(&self) -> Result<BTreeMap<i64, String>> {
+        let field_key = self.field_key;
+        self.job(move |cell| async move {
+            let mut db = cell.lock().await;
+            let stored = stored_proxy_secrets(&mut db).await?;
+            let mut secrets = BTreeMap::new();
+            for (id, sealed) in stored {
+                match field::decrypt(&field_key, &sealed) {
+                    Ok(password) => {
+                        secrets.insert(id, password);
+                    }
+                    Err(error) => log::warn!("代理档案 {id} 密码解密失败，已跳过: {error}"),
+                }
+            }
+            Ok(secrets)
+        })
+        .await
+    }
+
+    /// 保存网络偏好：`json` 为不含明文密码的 `NetworkPrefs`，`secrets` 为明文密码表
+    /// （写入前逐条字段加密）。两项在同一个库任务里写入，避免并发落库互相覆盖。
+    pub async fn save_network_prefs(
+        &self,
+        json: &str,
+        secrets: &BTreeMap<i64, String>,
+    ) -> Result<()> {
+        let (json, secrets, field_key) = (json.to_string(), secrets.clone(), self.field_key);
+        self.job(move |cell| async move {
+            let mut db = cell.lock().await;
+            let mut sealed = BTreeMap::new();
+            for (id, password) in &secrets {
+                if password.is_empty() {
+                    continue;
+                }
+                sealed.insert(*id, field::encrypt(&field_key, password)?);
+            }
+            put_proxy_secrets(&mut db, &sealed).await?;
+            put_setting(&mut db, "network", &json).await
+        })
+        .await
+    }
+
     /// 读取设置项（缺失为 None）。
     pub async fn setting(&self, name: &str) -> Result<Option<String>> {
         let name = name.to_string();
@@ -767,6 +818,13 @@ impl Vault {
                     .with_context(|| format!("导出主机 {id} 的内嵌私钥失败"))?;
                 host_keys.push((id, pem));
             }
+            let stored_proxies = stored_proxy_secrets(&mut db).await?;
+            let mut proxy_secrets = Vec::with_capacity(stored_proxies.len());
+            for (id, sealed) in stored_proxies {
+                let password = field::decrypt(&field_key, &sealed)
+                    .with_context(|| format!("导出代理档案 {id} 的密码失败"))?;
+                proxy_secrets.push((id, password));
+            }
             let known = Query::<List<KnownHostRow>>::all()
                 .exec(&mut *db as &mut dyn toasty::Executor)
                 .await
@@ -774,10 +832,11 @@ impl Vault {
             Ok(VaultDump {
                 hosts: dumped,
                 host_keys,
-                // 内嵌私钥表另存为明文形态（上面已解密），原始密文行不随设置搬迁。
+                proxy_secrets,
+                // 内嵌私钥 / 代理密码表另存为明文形态（上面已解密），原始密文行不随设置搬迁。
                 settings: settings
                     .iter()
-                    .filter(|s| s.name != HOST_KEYS_SETTING)
+                    .filter(|s| s.name != HOST_KEYS_SETTING && s.name != PROXY_SECRETS_SETTING)
                     .map(|s| (s.name.clone(), s.value.clone()))
                     .collect(),
                 known_hosts: known
@@ -797,9 +856,10 @@ impl Vault {
 
     /// 导入另一库导出的全部数据（换主密钥后写入新库）。
     pub async fn import_dump(&self, dump: &VaultDump) -> Result<()> {
-        let (hosts, host_keys, settings, known_hosts, field_key) = (
+        let (hosts, host_keys, proxy_secrets, settings, known_hosts, field_key) = (
             dump.hosts.clone(),
             dump.host_keys.clone(),
+            dump.proxy_secrets.clone(),
             dump.settings.clone(),
             dump.known_hosts.clone(),
             self.field_key,
@@ -816,6 +876,14 @@ impl Vault {
                     stored.insert(*id, field::encrypt(&field_key, pem)?);
                 }
                 put_host_keys(&mut db, &stored).await?;
+            }
+            if !proxy_secrets.is_empty() {
+                // 同上：代理密码也按新库的字段密钥重新加密。
+                let mut stored = BTreeMap::new();
+                for (id, password) in &proxy_secrets {
+                    stored.insert(*id, field::encrypt(&field_key, password)?);
+                }
+                put_proxy_secrets(&mut db, &stored).await?;
             }
             for (name, value) in &settings {
                 put_setting(&mut db, name, value).await?;
@@ -1000,6 +1068,27 @@ async fn put_host_keys(db: &mut toasty::Db, keys: &BTreeMap<i64, String>) -> Res
     put_setting(db, HOST_KEYS_SETTING, &text).await
 }
 
+/// 代理密码表（profile_id → 字段密文）。损坏时拒绝继续，避免随后整表回写抹掉其余密码。
+async fn stored_proxy_secrets(db: &mut toasty::Db) -> Result<BTreeMap<i64, String>> {
+    let Some(raw) = raw_setting(db, PROXY_SECRETS_SETTING).await? else {
+        return Ok(BTreeMap::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "代理密码表损坏（{}），拒绝变更以免丢失其余条目",
+            PROXY_SECRETS_SETTING
+        )
+    })
+}
+
+async fn put_proxy_secrets(db: &mut toasty::Db, secrets: &BTreeMap<i64, String>) -> Result<()> {
+    let text = serde_json::to_string(secrets).context("序列化代理密码表失败")?;
+    put_setting(db, PROXY_SECRETS_SETTING, &text).await
+}
+
 async fn put_known_host(
     db: &mut toasty::Db,
     host_port: &str,
@@ -1021,6 +1110,8 @@ pub struct VaultDump {
     pub hosts: Vec<(HostConfig, Option<String>)>,
     /// 内嵌私钥（host_id → PEM 明文）。
     pub host_keys: Vec<(i64, String)>,
+    /// 代理管理器密码（profile_id → 明文）。
+    pub proxy_secrets: Vec<(i64, String)>,
     pub settings: Vec<(String, String)>,
     pub known_hosts: Vec<(String, String, String)>,
 }
@@ -1405,6 +1496,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 代理密码独立加密落库：设置里只存脱敏 JSON，密码走 field 加密；
+    /// 重新保存时整表替换，删掉的档案不会残留旧密文。
+    #[tokio::test]
+    async fn proxy_secrets_encrypted_and_replaced() {
+        let dir = temp_dir("ruterm-proxy-secret-test");
+        let mode = StorageMode::Global(dir.clone());
+        let rt = tokio::runtime::Handle::current();
+        let vault = Vault::open(&mode, "2b".repeat(32), rt.clone())
+            .await
+            .expect("打开加密库失败");
+        let json = r#"{"proxies":[{"id":1,"name":"p1","kind":"socks5","host":"h.example","port":1080,"username":"u"}],"default_proxy":1}"#;
+        vault
+            .save_network_prefs(json, &BTreeMap::from([(1, "px-secret".to_string())]))
+            .await
+            .unwrap();
+        assert_eq!(
+            vault.setting("network").await.unwrap().as_deref(),
+            Some(json)
+        );
+        assert_eq!(
+            vault
+                .load_proxy_secrets()
+                .await
+                .unwrap()
+                .get(&1)
+                .map(String::as_str),
+            Some("px-secret")
+        );
+        drop(vault);
+        // 密文落盘：整个数据目录里搜不到明文密码。
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            assert!(
+                !bytes.windows(b"px-secret".len()).any(|w| w == b"px-secret"),
+                "库文件 {:?} 里出现明文代理密码",
+                entry.path()
+            );
+        }
+        let vault = Vault::open(&mode, "2b".repeat(32), rt.clone())
+            .await
+            .expect("重开失败");
+        assert_eq!(
+            vault.load_proxy_secrets().await.unwrap().len(),
+            1,
+            "重开后代理密码丢失"
+        );
+        // 换一组密码保存：旧档案的密文被整表清掉。
+        vault
+            .save_network_prefs(json, &BTreeMap::from([(2, "pw-2".to_string())]))
+            .await
+            .unwrap();
+        let secrets = vault.load_proxy_secrets().await.unwrap();
+        assert!(!secrets.contains_key(&1), "已删除档案的旧密码仍残留");
+        assert_eq!(secrets.get(&2).map(String::as_str), Some("pw-2"));
+        drop(vault);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 换主密钥的文件搬迁全流程（新建暂存库 → 全量导入 → 旧库让位 → 新库就位）：
     /// 主机、已存密码、设置与 known_hosts 必须一项不少——曾出现"设置主密码后主机消失"。
     #[tokio::test]
@@ -1434,6 +1583,13 @@ mod tests {
         vault.set_password(7, Some("pw-7")).await.unwrap();
         vault.set_host_key(7, Some("INLINE-PEM-7")).await.unwrap();
         vault.set_setting("theme", "dark").await.unwrap();
+        vault
+            .save_network_prefs(
+                r#"{"proxies":[{"id":9,"name":"p9","kind":"http","host":"px.example","port":8080,"username":"u"}],"default_proxy":9}"#,
+                &BTreeMap::from([(9, "px-secret".to_string())]),
+            )
+            .await
+            .unwrap();
         assert_eq!(
             vault
                 .check_or_record_known_host("10.0.0.7:22", "fp-7", "ssh-ed25519")
@@ -1487,6 +1643,22 @@ mod tests {
         assert_eq!(
             reopened.setting("theme").await.unwrap().as_deref(),
             Some("dark")
+        );
+        assert_eq!(
+            reopened
+                .load_proxy_secrets()
+                .await
+                .unwrap()
+                .get(&9)
+                .map(String::as_str),
+            Some("px-secret"),
+            "搬迁后代理密码丢失（换库必须用新字段密钥重加密）"
+        );
+        assert_eq!(
+            reopened.setting("network").await.unwrap().as_deref(),
+            Some(
+                r#"{"proxies":[{"id":9,"name":"p9","kind":"http","host":"px.example","port":8080,"username":"u"}],"default_proxy":9}"#
+            )
         );
         assert_eq!(
             reopened

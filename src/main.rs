@@ -90,6 +90,8 @@ actions!(
         CloseTab,
         CancelRename,
         OpenSettings,
+        CloseSettings,
+        CloseHostForm,
         OpenForward,
         SplitRight,
         SplitDown,
@@ -209,6 +211,9 @@ fn main() {
             // 就地改标签名时 Esc 取消（与查找条同一套路，不影响终端里的 Esc）。
             KeyBinding::new("escape", CancelRename, Some("TabRename")),
             KeyBinding::new("ctrl-,", OpenSettings, None),
+            // 设置弹窗 / 主机表单：Esc 关闭（输入框持有焦点时也生效）。
+            KeyBinding::new("escape", CloseSettings, Some("SettingsDialog")),
+            KeyBinding::new("escape", CloseHostForm, Some("HostForm")),
             // 终端内查找：Esc 只在查找条里关闭（终端里的 Esc 仍原样送给 shell）。
             KeyBinding::new("ctrl-f", FindInTerminal, None),
             KeyBinding::new("escape", CloseFind, Some("FindBar")),

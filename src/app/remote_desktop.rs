@@ -1082,6 +1082,13 @@ impl RuTermApp {
         if let Some(old) = desktop.image.take() {
             desktop.drop_queue.push(old);
         }
+        let (desktop_protocol, shared, username, domain, request_size) = (
+            desktop.protocol,
+            desktop.shared,
+            desktop.username.clone(),
+            desktop.domain.clone(),
+            desktop.request_size,
+        );
         tab.ended = false;
         tab.failed = false;
         tab.last_error = None;
@@ -1098,8 +1105,9 @@ impl RuTermApp {
             self.status = tr!(cx, "正在连接远程桌面 {addr}…", addr = addr);
         }
         // 按地址 + 协议找到来源主机，取它的代理覆盖（没有则用全局）。
+        // 配置损坏 / 档案缺失时直接失败并给出原因，不静默改为直连。
         let proxy = {
-            let kind = match desktop.protocol {
+            let kind = match desktop_protocol {
                 crate::desktop::Protocol::Rdp => crate::sessions::ProtocolKind::Rdp,
                 crate::desktop::Protocol::Vnc => crate::sessions::ProtocolKind::Vnc,
             };
@@ -1108,17 +1116,23 @@ impl RuTermApp {
                 .iter()
                 .find(|saved| saved.host == host && saved.port == port && saved.protocol == kind)
                 .and_then(|saved| saved.extras.proxy.as_ref());
-            crate::protocols::proxy::resolve(choice, &self.network_prefs)
+            match crate::protocols::proxy::resolve_checked(choice, &self.network_prefs) {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    self.fail_desktop(id, token, format!("代理配置无效：{error}"), cx);
+                    return;
+                }
+            }
         };
         let config = crate::desktop::Config {
-            protocol: desktop.protocol,
+            protocol: desktop_protocol,
             host,
             port,
             password: (!password.is_empty()).then_some(password),
-            shared: desktop.shared,
-            username: (!desktop.username.is_empty()).then(|| desktop.username.clone()),
-            domain: (!desktop.domain.is_empty()).then(|| desktop.domain.clone()),
-            size: desktop.request_size,
+            shared,
+            username: (!username.is_empty()).then_some(username),
+            domain: (!domain.is_empty()).then_some(domain),
+            size: request_size,
             proxy,
         };
         let handle = rgpui::tokio::Tokio::handle(cx);

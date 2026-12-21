@@ -417,6 +417,11 @@ impl RuTermApp {
         let local_files = LocalFilesPrefs::from_json(&settings.local_files);
         let update_prefs = UpdatePrefs::from_json(&settings.update);
         let network_prefs = crate::sessions::NetworkPrefs::from_json(&settings.network);
+        // 旧版 settings.json 可能残留明文代理密码：内存继续使用，但立刻把脱敏后的
+        // JSON 写回磁盘（密码只在启用凭据库时以字段加密形式持久化）。
+        if !network_prefs.password_map().is_empty() {
+            store.save_network(&network_prefs.to_json());
+        }
         // 终端配色预设管理器：全局一份，`TerminalView::set_theme` 与自建样式都从这里取。
         if !cx.has_global::<ThemeManager>() {
             cx.set_global(ThemeManager::new(None));
@@ -977,16 +982,41 @@ impl RuTermApp {
                     }
                 });
             }
-            // 全局网络偏好（出站代理）同样以库内为准。
-            if let Ok(Some(json)) = vault.setting("network").await {
-                let prefs = crate::sessions::NetworkPrefs::from_json(&json);
-                let _ = this.update(cx, |this, cx| {
-                    if this.network_prefs != prefs {
-                        this.network_prefs = prefs;
-                        cx.notify();
+            // 全局网络偏好（出站代理）同样以库内为准；代理密码单独从字段加密表读取回填。
+            // 旧库里 `settings.network` 可能还带明文密码：发现后立即改写成"脱敏 JSON +
+            // 加密密码表"两份，明文不再留在库里。
+            let network_json = vault
+                .setting("network")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let mut prefs = crate::sessions::NetworkPrefs::from_json(&network_json);
+            let stored_secrets = match vault.load_proxy_secrets().await {
+                Ok(secrets) => secrets,
+                Err(error) => {
+                    log::warn!("读取代理密码失败: {error}");
+                    Default::default()
+                }
+            };
+            prefs.apply_passwords(&stored_secrets);
+            let redacted = prefs.to_json();
+            let secrets = prefs.password_map();
+            if redacted != network_json || secrets != stored_secrets {
+                let vault = vault.clone();
+                cx.spawn(async move |_| {
+                    if let Err(error) = vault.save_network_prefs(&redacted, &secrets).await {
+                        log::warn!("迁移代理密码到加密表失败: {error}");
                     }
-                });
+                })
+                .detach();
             }
+            let _ = this.update(cx, |this, cx| {
+                if this.network_prefs != prefs {
+                    this.network_prefs = prefs;
+                    cx.notify();
+                }
+            });
             // 托盘开关：启动时读 settings.json；库内若有更新值（换机器等）在此补齐。
             if let Ok(Some(value)) = vault.setting("tray").await {
                 let enabled = value == "1" || value.eq_ignore_ascii_case("true");
@@ -1881,6 +1911,8 @@ impl Render for RuTermApp {
             .on_action(cx.listener(Self::close_active_tab))
             .on_action(cx.listener(Self::cancel_rename))
             .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::close_settings_action))
+            .on_action(cx.listener(Self::close_host_form_action))
             .on_action(cx.listener(Self::open_forward_action))
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::split_down))

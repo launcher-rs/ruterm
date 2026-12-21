@@ -2,6 +2,7 @@
 //!
 //! 凭据策略：密码不入库，连接时临时输入；私钥只存路径。
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -419,8 +420,17 @@ impl NetworkPrefs {
         }
     }
 
+    /// 序列化用于落盘的 JSON：**不包含任何代理密码**。
+    ///
+    /// 密码单独走 [`Self::password_map`]，由应用层经凭据库字段加密后存入
+    /// `settings.proxy_secrets`；这样 `settings.network` 与降级 `settings.json`
+    /// 里永远看不到明文密码。
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+        let mut redacted = self.clone();
+        for profile in &mut redacted.proxies {
+            profile.password.clear();
+        }
+        serde_json::to_string(&redacted).unwrap_or_default()
     }
 
     pub fn from_json(text: &str) -> Self {
@@ -432,8 +442,25 @@ impl NetworkPrefs {
         prefs
     }
 
+    /// 全部非空代理密码（档案 id → 明文，仅用于内存传递与加密落库）。
+    pub fn password_map(&self) -> BTreeMap<i64, String> {
+        self.proxies
+            .iter()
+            .filter(|profile| !profile.password.is_empty())
+            .map(|profile| (profile.id, profile.password.clone()))
+            .collect()
+    }
+
+    /// 把解密后的代理密码回填到内存档案；缺失的档案保持空密码。
+    pub fn apply_passwords(&mut self, secrets: &BTreeMap<i64, String>) {
+        for profile in &mut self.proxies {
+            profile.password = secrets.get(&profile.id).cloned().unwrap_or_default();
+        }
+    }
+
     /// 把旧版「启用开关 + 单个全局代理」迁成一条具名档案：
     /// 开着就同时设为默认代理，关着也保留配置供用户手动选用。
+    /// 档案名留空，展示时自动退化为 `host:port`，避免把界面语言写死进持久化数据。
     fn migrate_legacy(&mut self) {
         let proxy = std::mem::take(&mut self.legacy_proxy);
         let enabled = std::mem::take(&mut self.legacy_enabled);
@@ -441,8 +468,7 @@ impl NetworkPrefs {
             return;
         }
         let id = self.next_id();
-        self.proxies
-            .push(ProxyProfile::from_config(id, "默认代理", &proxy));
+        self.proxies.push(ProxyProfile::from_config(id, "", &proxy));
         if enabled && self.default_proxy.is_none() {
             self.default_proxy = Some(id);
         }

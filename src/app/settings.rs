@@ -1,11 +1,11 @@
 //! //! 设置弹窗：分页导航与各分页（外观 / 状态栏 / 终端 / 会话）渲染，会话偏好持久化。
 
 use rgpui::components::Select;
-use rgpui::input_ui::{Input, InputEvent, InputState};
+use rgpui::input_ui::{Input, InputContentType, InputEvent, InputState};
 use rgpui::prelude::*;
 use rgpui::{
     AnyElement, Button, ButtonVariants, Checkbox, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, ScrollableElement, SharedString,
+    IntoElement, MouseButton, ParentElement, Point, ScrollHandle, ScrollableElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, h_flex, px, v_flex,
 };
 
@@ -35,6 +35,10 @@ pub(super) struct SettingsState {
     pub(super) proxy_editing: Option<i64>,
     /// 代理编辑表单当前选择的代理类型。
     pub(super) proxy_kind: ProxyKind,
+    /// 待确认删除的代理档案 id：行内二次确认，避免一点就静默改掉主机路由。
+    pub(super) proxy_confirm_delete: Option<i64>,
+    /// 内容区滚动句柄：切到代理整页编辑 / 返回列表时回到顶部，不保留旧滚动位置。
+    pub(super) scroll: ScrollHandle,
 }
 
 /// 「设置 → 网络」代理管理器的编辑表单输入框（集中持有，跟随 app 生命周期）。
@@ -139,6 +143,8 @@ impl RuTermApp {
             busy: false,
             proxy_editing: None,
             proxy_kind: ProxyKind::Socks5,
+            proxy_confirm_delete: None,
+            scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -152,6 +158,7 @@ impl RuTermApp {
             return;
         }
         state.tab = ix;
+        state.scroll.set_offset(Point::default());
         cx.notify();
     }
 
@@ -204,6 +211,24 @@ impl RuTermApp {
         cx.notify();
     }
 
+    /// Esc（SettingsDialog 上下文）：代理编辑页先退回网络列表，其余情况关闭设置弹窗。
+    pub(super) fn close_settings_action(
+        &mut self,
+        _: &crate::CloseSettings,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|state| state.proxy_editing.is_some())
+        {
+            self.cancel_proxy_edit(cx);
+        } else {
+            self.close_settings(cx);
+        }
+    }
+
     /// Ctrl+, / 菜单项与 ⚙：打开设置弹窗。
     pub(super) fn open_settings_action(
         &mut self,
@@ -233,6 +258,7 @@ impl RuTermApp {
             _ => self.render_vault_tab(&pal, state, passphrase_mode, unlocked, cx),
         };
         let entity = cx.entity();
+        let settings_scroll = state.scroll.clone();
         // 竖排分页条目：不套底色不描边，选中项靠左侧强调色竖条 + 粗体区分，
         // 未选中项只弱化文字色（竖条留空占位，文字位置不跳）。
         let tab_item =
@@ -278,6 +304,7 @@ impl RuTermApp {
             .child(
                 v_flex()
                     .id("settings-dialog")
+                    .key_context("SettingsDialog")
                     // 尺寸固定：切分页不再让弹窗忽大忽小，超出部分交给内容区滚动。
                     .w(px(SETTINGS_DIALOG_W))
                     .h(px(SETTINGS_DIALOG_H))
@@ -358,11 +385,13 @@ impl RuTermApp {
                             .child(div().w(px(1.0)).flex_shrink_0().bg(pal.border))
                             .child(
                                 v_flex()
+                                    .id("settings-content")
                                     .flex_1()
                                     .min_w_0()
                                     // 显式定高：滚动容器要有确定边界，否则内容只会溢出被裁。
                                     .h(px(SETTINGS_CONTENT_H))
                                     .pl_5()
+                                    .track_scroll(&settings_scroll)
                                     .overflow_y_scrollbar()
                                     .child(body),
                             ),
@@ -1118,6 +1147,8 @@ impl RuTermApp {
             state.proxy_editing = Some(0);
             state.proxy_kind = ProxyKind::Socks5;
             state.error = None;
+            state.info = None;
+            state.scroll.set_offset(Point::default());
         }
         self.fill_proxy_inputs(None, window, cx);
         if let Some(inputs) = &self.network_inputs {
@@ -1140,6 +1171,8 @@ impl RuTermApp {
             state.proxy_editing = Some(id);
             state.proxy_kind = profile.kind;
             state.error = None;
+            state.info = None;
+            state.scroll.set_offset(Point::default());
         }
         self.fill_proxy_inputs(Some(&profile), window, cx);
         if let Some(inputs) = &self.network_inputs {
@@ -1153,6 +1186,8 @@ impl RuTermApp {
         if let Some(state) = self.settings.as_mut() {
             state.proxy_editing = None;
             state.error = None;
+            state.info = None;
+            state.scroll.set_offset(Point::default());
         }
         cx.notify();
     }
@@ -1255,6 +1290,8 @@ impl RuTermApp {
         if let Some(state) = self.settings.as_mut() {
             state.proxy_editing = None;
             state.error = None;
+            state.info = None;
+            state.scroll.set_offset(Point::default());
         }
         // 规范化端口显示（空端口按默认端口补全）。
         let normalized = port.to_string();
@@ -1267,11 +1304,43 @@ impl RuTermApp {
         self.persist_network_prefs(cx);
     }
 
-    /// 删除代理档案：清掉默认选择，并把指向它的主机重置为「跟随默认」。
-    pub(super) fn delete_proxy_profile(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.network_prefs.remove_profile(id).is_none() {
+    /// 请求删除代理档案：先进二次确认态，明说会影响哪些主机的路由。
+    pub(super) fn ask_delete_proxy(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.network_prefs.profile(id).is_none() {
             return;
         }
+        if let Some(state) = self.settings.as_mut() {
+            state.proxy_confirm_delete = Some(id);
+            state.error = None;
+        }
+        cx.notify();
+    }
+
+    /// 取消删除代理档案。
+    pub(super) fn cancel_delete_proxy(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.settings.as_mut() {
+            state.proxy_confirm_delete = None;
+        }
+        cx.notify();
+    }
+
+    /// 确认删除代理档案（行内二次确认后调用）。
+    pub(super) fn confirm_delete_proxy(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Some(state) = self.settings.as_mut()
+            && state.proxy_confirm_delete == Some(id)
+        {
+            state.proxy_confirm_delete = None;
+        }
+        self.delete_proxy_profile(id, cx);
+    }
+
+    /// 删除代理档案：清掉默认选择，把指向它的主机重置为「跟随默认」，
+    /// 并同步清掉表单里尚未保存的引用，避免界面显示与实际保存不一致。
+    pub(super) fn delete_proxy_profile(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(removed) = self.network_prefs.remove_profile(id) else {
+            return;
+        };
+        let removed_name = removed.display_name();
         let affected: Vec<HostConfig> = self
             .hosts
             .iter()
@@ -1280,6 +1349,7 @@ impl RuTermApp {
             })
             .cloned()
             .collect();
+        let affected_count = affected.len();
         for mut host in affected {
             if let Some(current) = self.hosts.iter_mut().find(|item| item.id == host.id) {
                 current.extras.proxy = None;
@@ -1288,11 +1358,30 @@ impl RuTermApp {
             self.persist_host(&host, cx);
             self.note_host_extras(&host, cx);
         }
-        if let Some(state) = self.settings.as_mut()
-            && state.proxy_editing == Some(id)
+        // 正开着的编辑表单若选的就是这个档案：回退为跟随默认，预览与保存保持一致。
+        if let Some(form) = self.new_host.as_mut()
+            && matches!(form.proxy_choice, ProxyChoice::Profile(profile) if profile == id)
         {
-            state.proxy_editing = None;
+            form.proxy_choice = ProxyChoice::Inherit;
         }
+        if let Some(state) = self.settings.as_mut() {
+            if state.proxy_editing == Some(id) {
+                state.proxy_editing = None;
+            }
+            if state.proxy_confirm_delete == Some(id) {
+                state.proxy_confirm_delete = None;
+            }
+        }
+        self.status = if affected_count > 0 {
+            tr!(
+                cx,
+                "已删除代理「{name}」，{count} 台主机改为跟随默认代理",
+                name = removed_name,
+                count = affected_count
+            )
+        } else {
+            tr!(cx, "已删除代理「{name}」", name = removed_name)
+        };
         cx.notify();
         self.persist_network_prefs(cx);
     }
@@ -1336,15 +1425,18 @@ impl RuTermApp {
         id
     }
 
-    /// 全局网络偏好落库；加密库不可用时退回旧 settings.json。
+    /// 全局网络偏好落库：脱敏 JSON 走 `settings.network`，代理密码单独字段加密
+    /// 写入 `settings.proxy_secrets`；加密库不可用时退回旧 settings.json（仅脱敏 JSON，
+    /// 密码只留内存，绝不落明文）。
     fn persist_network_prefs(&self, cx: &mut Context<Self>) {
         let json = self.network_prefs.to_json();
+        let secrets = self.network_prefs.password_map();
         let Some(vault) = self.vault.clone() else {
             self.store.save_network(&json);
             return;
         };
         cx.spawn(async move |_, _| {
-            if let Err(error) = vault.set_setting("network", &json).await {
+            if let Err(error) = vault.save_network_prefs(&json, &secrets).await {
                 log::warn!("写入库内网络偏好失败: {error}");
             }
         })
@@ -1451,6 +1543,11 @@ impl RuTermApp {
         for profile in &prefs.proxies {
             let id = profile.id;
             let is_default = prefs.default_proxy == Some(id);
+            let confirming = self
+                .settings
+                .as_ref()
+                .and_then(|state| state.proxy_confirm_delete)
+                == Some(id);
             let used = self
                 .hosts
                 .iter()
@@ -1469,6 +1566,8 @@ impl RuTermApp {
             let ent_star = entity.clone();
             let ent_edit = entity.clone();
             let ent_del = entity.clone();
+            let ent_cancel = entity.clone();
+            let ent_confirm = entity.clone();
             body = body.child(
                 h_flex()
                     .id(SharedString::from(format!("network-proxy-{id}")))
@@ -1479,7 +1578,13 @@ impl RuTermApp {
                     .py_1p5()
                     .rounded(px(5.0))
                     .border_1()
-                    .border_color(if is_default { pal.accent } else { pal.border })
+                    .border_color(if confirming {
+                        pal.danger
+                    } else if is_default {
+                        pal.accent
+                    } else {
+                        pal.border
+                    })
                     .child(
                         v_flex()
                             .flex_1()
@@ -1487,10 +1592,13 @@ impl RuTermApp {
                             .gap_0p5()
                             .child(
                                 h_flex()
+                                    .min_w_0()
                                     .gap_1p5()
                                     .items_center()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(FontWeight(500.0))
                                             .child(profile.display_name()),
@@ -1508,37 +1616,96 @@ impl RuTermApp {
                                         )
                                     }),
                             )
-                            .child(div().text_xs().text_color(pal.muted).child(tr!(
-                                cx,
-                                "{kind} · {addr}{used}",
-                                kind = profile.kind.label(),
-                                addr = profile.addr(),
-                                used = used_note
-                            ))),
+                            .child(if confirming {
+                                let note = if is_default && used > 0 {
+                                    tr!(
+                                        cx,
+                                        "删除后默认代理改为直连，使用它的 {n} 台主机将回退为跟随默认。",
+                                        n = used
+                                    )
+                                } else if is_default {
+                                    tr!(cx, "它是当前默认代理，删除后默认代理改为直连。")
+                                } else if used > 0 {
+                                    tr!(
+                                        cx,
+                                        "正在使用的 {n} 台主机将回退为跟随默认代理。",
+                                        n = used
+                                    )
+                                } else {
+                                    tr!(cx, "删除后不可恢复。")
+                                };
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.danger)
+                                    .child(note)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child(tr!(
+                                        cx,
+                                        "{kind} · {addr}{used}",
+                                        kind = profile.kind.label(),
+                                        addr = profile.addr(),
+                                        used = used_note
+                                    ))
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         h_flex()
                             .flex_shrink_0()
                             .gap_1()
-                            .when(!is_default, |this| {
+                            .when(confirming, |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!(
-                                        "network-proxy-default-{id}"
+                                        "network-proxy-delete-cancel-{id}"
                                     )))
-                                    .label(tr!(cx, "设为默认"))
+                                    .label(tr!(cx, "取消"))
                                     .ghost()
                                     .compact()
-                                    .on_click(
-                                        move |_, _, cx| {
+                                    .on_click(move |_, _, cx| {
+                                        ent_cancel
+                                            .update(cx, |this, cx| this.cancel_delete_proxy(cx));
+                                    }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "network-proxy-delete-confirm-{id}"
+                                    )))
+                                    .label(tr!(cx, "确认删除"))
+                                    .danger()
+                                    .compact()
+                                    .on_click(move |_, _, cx| {
+                                        ent_confirm.update(cx, |this, cx| {
+                                            this.confirm_delete_proxy(id, cx)
+                                        });
+                                    }),
+                                )
+                            })
+                            .when(!confirming, |this| {
+                                this.when(!is_default, |this| {
+                                    this.child(
+                                        Button::new(SharedString::from(format!(
+                                            "network-proxy-default-{id}"
+                                        )))
+                                        .label(tr!(cx, "设为默认"))
+                                        .ghost()
+                                        .compact()
+                                        .on_click(move |_, _, cx| {
                                             ent_star.update(cx, |this, cx| {
                                                 this.set_default_proxy(Some(id), cx)
                                             });
-                                        },
-                                    ),
-                                )
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!("network-proxy-edit-{id}")))
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "network-proxy-edit-{id}"
+                                    )))
                                     .label(tr!(cx, "编辑"))
                                     .ghost()
                                     .compact()
@@ -1547,20 +1714,22 @@ impl RuTermApp {
                                             this.start_proxy_edit(id, window, cx)
                                         });
                                     }),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "network-proxy-delete-{id}"
-                                )))
-                                .label(tr!(cx, "删除"))
-                                .danger()
-                                .outline()
-                                .compact()
-                                .on_click(move |_, _, cx| {
-                                    ent_del
-                                        .update(cx, |this, cx| this.delete_proxy_profile(id, cx));
-                                }),
-                            ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "network-proxy-delete-{id}"
+                                    )))
+                                    .label(tr!(cx, "删除"))
+                                    .danger()
+                                    .outline()
+                                    .compact()
+                                    .on_click(move |_, _, cx| {
+                                        ent_del.update(cx, |this, cx| {
+                                            this.ask_delete_proxy(id, cx)
+                                        });
+                                    }),
+                                )
+                            }),
                     ),
             );
         }
@@ -1598,6 +1767,28 @@ impl RuTermApp {
                         .child(label),
                 )
                 .child(styled_input(Input::new(input), pal).flex_1())
+        };
+        let secret_field = |label: SharedString, input: &Entity<InputState>| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(72.0))
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(pal.muted)
+                        .child(label),
+                )
+                .child(
+                    styled_input(
+                        Input::new(input)
+                            .content_type(InputContentType::Password)
+                            .mask_toggle(),
+                        pal,
+                    )
+                    .flex_1(),
+                )
         };
         let kind_options: Vec<SharedString> = vec![tr!(cx, "SOCKS5"), tr!(cx, "HTTP CONNECT")];
         let kind_selected = if kind == ProxyKind::Socks5 { 0 } else { 1 };
@@ -1661,7 +1852,17 @@ impl RuTermApp {
                     .child(field(tr!(cx, "主机"), &inputs.host))
                     .child(field(tr!(cx, "端口"), &inputs.port))
                     .child(field(tr!(cx, "用户名"), &inputs.user))
-                    .child(field(tr!(cx, "密码"), &inputs.password)),
+                    .child(secret_field(tr!(cx, "密码"), &inputs.password))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(if self.vault.is_some() {
+                                tr!(cx, "密码加密保存在本地凭据库，不回显到明文配置。")
+                            } else {
+                                tr!(cx, "未启用凭据库：密码仅本次运行有效，不会明文写入磁盘。")
+                            }),
+                    ),
             )
             .when(error.is_some(), |this| {
                 this.child(

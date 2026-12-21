@@ -2013,9 +2013,11 @@ mod tests {
         assert!(!old_default.shell_integration);
 
         // 新版明确选择会保留。
-        let mut opted_in = TerminalPrefs::default();
-        opted_in.shell_integration = true;
-        opted_in.shell_integration_configured = true;
+        let opted_in = TerminalPrefs {
+            shell_integration: true,
+            shell_integration_configured: true,
+            ..Default::default()
+        };
         assert!(TerminalPrefs::from_json(&opted_in.to_json()).shell_integration);
     }
 

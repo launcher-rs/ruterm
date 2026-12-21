@@ -798,6 +798,7 @@ impl RuTermApp {
         self.hosts.retain(|host| !ids.contains(&host.id));
         for host in &removed {
             self.inline_keys.remove(&host.id);
+            self.forget_secret_cache(host);
         }
         // 最近连接里也清掉死 id：所有使用点虽有过滤自愈，但脏数据会随
         // persist_recent_hosts 一路写回库，不如删的时候顺手清干净。
@@ -841,6 +842,16 @@ impl RuTermApp {
         cx.notify();
     }
 
+    /// 删除端点时清掉它在进程内缓存的密码 / 私钥口令，避免已删凭证继续留在内存里。
+    fn forget_secret_cache(&mut self, host: &HostConfig) {
+        self.password_cache.remove(&host.addr());
+        if host.protocol.is_desktop() {
+            let key =
+                super::remote_desktop::desktop_cache_key(&host.host, host.port, &host.user, "");
+            self.password_cache.remove(&key);
+        }
+    }
+
     /// 删除机器下的单个协议端点（编辑多协议主机时移除某种协议），保留同机其它端点。
     pub(super) fn delete_endpoint(&mut self, id: i64, cx: &mut Context<Self>) {
         let Some(host) = self.hosts.iter().find(|host| host.id == id).cloned() else {
@@ -849,6 +860,7 @@ impl RuTermApp {
         let label = format!("{} {}", host.protocol.label(), host.addr());
         self.hosts.retain(|host| host.id != id);
         self.inline_keys.remove(&id);
+        self.forget_secret_cache(&host);
         self.recent_hosts.retain(|recent| *recent != id);
         if let Some(vault) = self.vault.clone() {
             cx.spawn(async move |_, _| {
@@ -914,9 +926,13 @@ impl RuTermApp {
                 .copied()
                 .find(|member| *member != id)
         });
-        let next =
+        let mut next =
             next_id.and_then(|next_id| self.hosts.iter().find(|host| host.id == next_id).cloned());
         self.delete_endpoint(id, cx);
+        // 切到剩余端点前同样规范化代理选择（旧内联代理迁移 / 悬空引用回退）。
+        if let Some(host) = next.as_mut() {
+            self.prepare_form_proxy(host, cx);
+        }
         let mut close_form = false;
         if let Some(form) = self.new_host.as_mut() {
             form.machine_members.retain(|member| *member != id);

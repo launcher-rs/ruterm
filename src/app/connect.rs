@@ -43,17 +43,25 @@ impl RuTermApp {
 
     /// 解析一次连接最终使用的出站代理：主机选择 > 默认代理 > 直连。
     /// 各协议 start 方法在建连前调用；重连时会重新解析，因此无需进 Resume 快照。
-    fn proxy_for(&self, source: Option<&HostConfig>) -> Option<crate::sessions::ProxyConfig> {
-        crate::protocols::proxy::resolve(
+    /// 代理配置缺失 / 不完整时返回错误，绝不静默降级为直连。
+    fn proxy_for(
+        &self,
+        source: Option<&HostConfig>,
+    ) -> Result<Option<crate::sessions::ProxyConfig>, String> {
+        crate::protocols::proxy::resolve_checked(
             source.and_then(|host| host.extras.proxy.as_ref()),
             &self.network_prefs,
         )
+        .map_err(|error| error.to_string())
     }
 
     /// SSH 第一跳（本机 → 跳板机或目标）的代理：跳板机自身显式配置的代理优先，
     /// 否则沿用目标主机的选择（通常是「跟随默认」）。跳板机之后的跳走 direct-tcpip，
     /// 不再经过代理。
-    fn first_hop_proxy_for(&self, host: &HostConfig) -> Option<crate::sessions::ProxyConfig> {
+    fn first_hop_proxy_for(
+        &self,
+        host: &HostConfig,
+    ) -> Result<Option<crate::sessions::ProxyConfig>, String> {
         if let Some(jump) = host
             .proxy_jump
             .and_then(|id| self.hosts.iter().find(|item| item.id == id))
@@ -61,10 +69,19 @@ impl RuTermApp {
             let choice = jump.extras.proxy.as_ref();
             if choice.is_some_and(|choice| !matches!(choice, crate::sessions::ProxyChoice::Inherit))
             {
-                return crate::protocols::proxy::resolve(choice, &self.network_prefs);
+                return crate::protocols::proxy::resolve_checked(choice, &self.network_prefs)
+                    .map_err(|error| error.to_string());
             }
         }
         self.proxy_for(Some(host))
+    }
+
+    /// 连接前校验代理选择：配置损坏 / 引用失效时直接报错，不带着错误配置去建连。
+    fn check_proxy_for(&self, host: &HostConfig) -> Result<(), String> {
+        if host.protocol == ProtocolKind::Serial {
+            return Ok(());
+        }
+        self.first_hop_proxy_for(host).map(|_| ())
     }
 
     /// 会话日志开关打开时，为本次会话新建落盘文件；关闭或打开失败返回 None
@@ -99,6 +116,11 @@ impl RuTermApp {
         let Some(host) = self.hosts.iter().find(|host| host.id == id).cloned() else {
             return;
         };
+        if let Err(error) = self.check_proxy_for(&host) {
+            self.status = tr!(cx, "代理配置无效：{error}", error = error);
+            cx.notify();
+            return;
+        }
         // 桌面主机（RDP / VNC）：开桌面标签直接建连，缺密码时只问密码（不入库）。
         if host.protocol.is_desktop() {
             self.open_desktop_for_saved(&host, window, cx);
@@ -553,6 +575,24 @@ impl RuTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let first_hop_proxy = match host.as_ref() {
+            Some(host) => match self.first_hop_proxy_for(host) {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    self.status = tr!(cx, "无法连接：{error}", error = error);
+                    cx.notify();
+                    return;
+                }
+            },
+            None => match self.proxy_for(None) {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    self.status = tr!(cx, "无法连接：{error}", error = error);
+                    cx.notify();
+                    return;
+                }
+            },
+        };
         let Some((terminal, terminal_view, handles)) = self.open_external_terminal(id, window, cx)
         else {
             return;
@@ -570,10 +610,6 @@ impl RuTermApp {
             target: target.clone(),
             host: host.clone(),
             secret_from_vault,
-        };
-        let first_hop_proxy = match host.as_ref() {
-            Some(host) => self.first_hop_proxy_for(host),
-            None => self.proxy_for(None),
         };
         let crate::session::SshSession {
             handle:
@@ -853,6 +889,14 @@ impl RuTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let proxy = match self.proxy_for(source.as_ref()) {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                self.status = tr!(cx, "无法连接：{error}", error = error);
+                cx.notify();
+                return;
+            }
+        };
         let Some((terminal, terminal_view, handles)) = self.open_external_terminal(id, window, cx)
         else {
             return;
@@ -863,7 +907,6 @@ impl RuTermApp {
             port,
             source: source.clone(),
         };
-        let proxy = self.proxy_for(source.as_ref());
         let handle = crate::protocols::telnet::start(
             host,
             port,
@@ -933,6 +976,14 @@ impl RuTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let proxy = match self.proxy_for(source.as_ref()) {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                self.status = tr!(cx, "无法连接：{error}", error = error);
+                cx.notify();
+                return;
+            }
+        };
         let Some((terminal, terminal_view, handles)) = self.open_external_terminal(id, window, cx)
         else {
             return;
@@ -943,7 +994,6 @@ impl RuTermApp {
             port,
             source: source.clone(),
         };
-        let proxy = self.proxy_for(source.as_ref());
         let handle = crate::protocols::tcp::start(
             host,
             port,
@@ -1016,6 +1066,14 @@ impl RuTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let proxy = match self.proxy_for(source.as_ref()) {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                self.status = tr!(cx, "无法连接：{error}", error = error);
+                cx.notify();
+                return;
+            }
+        };
         let Some((terminal, terminal_view, handles)) = self.open_external_terminal(id, window, cx)
         else {
             return;
@@ -1034,7 +1092,6 @@ impl RuTermApp {
             mode: params.mode,
             source: source.clone(),
         };
-        let proxy = self.proxy_for(source.as_ref());
         let handle = crate::protocols::ws::start(
             url.clone(),
             params.mode,

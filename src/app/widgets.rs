@@ -115,18 +115,37 @@ impl RuTermApp {
                 let mut menu = menu;
                 if machine_hosts.len() > 1 {
                     // 多协议机器：右键「打开」列出全部端点，选哪个协议直接连哪个。
+                    // 子菜单标签取最短可区分形式：协议唯一时只写协议名，同协议多条才带 host:port。
+                    let mut protocol_counts: std::collections::HashMap<ProtocolKind, usize> =
+                        std::collections::HashMap::new();
+                    for member in &machine_hosts {
+                        *protocol_counts.entry(member.protocol).or_insert(0) += 1;
+                    }
+                    let labels: Vec<(i64, SharedString)> = machine_hosts
+                        .iter()
+                        .map(|member| {
+                            let label =
+                                if protocol_counts.get(&member.protocol).copied().unwrap_or(0) <= 1
+                                {
+                                    member.protocol.label().to_string()
+                                } else if member.protocol == ProtocolKind::Serial {
+                                    format!("{} · {}", member.protocol.label(), member.host)
+                                } else {
+                                    format!(
+                                        "{} · {}:{}",
+                                        member.protocol.label(),
+                                        member.host,
+                                        member.port
+                                    )
+                                };
+                            (member.id, SharedString::from(label))
+                        })
+                        .collect();
                     let sub_entity = entity.clone();
-                    let members = machine_hosts.clone();
                     let default = default_endpoint;
                     menu = menu.submenu(tr!(cx, "打开"), window, cx, move |submenu, _, _| {
                         let mut submenu = submenu;
-                        for member in members.clone() {
-                            let member_id = member.id;
-                            let label = SharedString::from(format!(
-                                "{} {}",
-                                member.protocol.label(),
-                                member.addr()
-                            ));
+                        for (member_id, label) in labels.clone() {
                             let sub_entity = sub_entity.clone();
                             submenu = submenu.item(Self::menu_item(
                                 sub_entity,

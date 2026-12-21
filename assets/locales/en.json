@@ -1247,5 +1247,16 @@
  "默认代理": "Default proxy",
  "保存后可在主机表单的「代理」分栏选用，或设为默认代理": "After saving, pick it under Proxy in the host form or set it as the default proxy",
  "密码在连接时输入": "The password is entered when connecting",
- "点击主机连接后会弹出密码框，可勾选「保存密码」加密存入本地凭据库，之后自动使用；服务器拒绝已保存密码时会自动清除并重新提示。需要主动清除时，可在主机右键菜单选择「重设 SSH 凭据」。": "Clicking the host opens a password prompt; tick \"Save password\" to store it encrypted in the local vault for automatic use next time. If the server rejects the saved password it is cleared automatically and prompted again. To clear it manually, use \"Reset SSH credentials\" from the host context menu."
+ "点击主机连接后会弹出密码框，可勾选「保存密码」加密存入本地凭据库，之后自动使用；服务器拒绝已保存密码时会自动清除并重新提示。需要主动清除时，可在主机右键菜单选择「重设 SSH 凭据」。": "Clicking the host opens a password prompt; tick \"Save password\" to store it encrypted in the local vault for automatic use next time. If the server rejects the saved password it is cleared automatically and prompted again. To clear it manually, use \"Reset SSH credentials\" from the host context menu.",
+ "代理配置无效：{error}": "Invalid proxy configuration: {error}",
+ "无法连接：{error}": "Cannot connect: {error}",
+ "点已配置协议切换（同协议多条会轮换），未配置则新增": "Click a configured protocol to switch (multiple of the same protocol cycle); otherwise a new one is added",
+ "已删除代理「{name}」，{count} 台主机改为跟随默认代理": "Deleted proxy \"{name}\"; {count} host(s) now follow the default proxy",
+ "已删除代理「{name}」": "Deleted proxy \"{name}\"",
+ "删除后默认代理改为直连，使用它的 {n} 台主机将回退为跟随默认。": "After deleting, the default proxy becomes direct; {n} host(s) using it will fall back to Follow default.",
+ "它是当前默认代理，删除后默认代理改为直连。": "It is the current default proxy; after deleting, the default becomes direct.",
+ "正在使用的 {n} 台主机将回退为跟随默认代理。": "{n} host(s) currently using it will fall back to Follow default.",
+ "删除后不可恢复。": "This cannot be undone.",
+ "密码加密保存在本地凭据库，不回显到明文配置。": "The password is stored encrypted in the local vault and never written to plaintext config.",
+ "未启用凭据库：密码仅本次运行有效，不会明文写入磁盘。": "Vault disabled: the password is only valid for this run and is never written to disk in plaintext."
 }
