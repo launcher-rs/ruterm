@@ -81,6 +81,63 @@ pub fn to_json(snippets: &[CommandSnippet]) -> String {
     serde_json::to_string(snippets).unwrap_or_else(|_| "[]".to_string())
 }
 
+/// 提取命令模板里的 `<...>` 占位符名（不含尖括号），按出现顺序去重。
+///
+/// 只认尖括号内不含空白与 shell 元字符的片段，避免把 `2>/dev/null`、
+/// `< file` 这类重定向误当成占位符。用于「执行 / 插入命令前先填参数」。
+pub fn placeholders(command: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = command;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            // 没有闭合的 `>`：后面全是普通文本（可能是输入重定向）。
+            break;
+        };
+        let name = &after[..end];
+        if !name.is_empty()
+            && !name.contains(char::is_whitespace)
+            && !name.contains([
+                '<', '>', '/', '\\', '|', ';', '&', '$', '*', '?', '(', ')', '\'', '"',
+            ])
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    names
+}
+
+/// 用 `values` 里的值替换命令中的 `<占位符>`；键是不含尖括号的名字。
+///
+/// 单次扫描替换：即使填入的值本身含 `<...>` 也不会被再次当成占位符。
+pub fn fill_placeholders(command: &str, values: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            out.push('<');
+            out.push_str(after);
+            return out;
+        };
+        let name = &after[..end];
+        match values.iter().find(|(key, _)| key == name) {
+            Some((_, value)) => out.push_str(value),
+            None => {
+                out.push('<');
+                out.push_str(name);
+                out.push('>');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 导入合并的统计：新增、重复跳过、超出条数上限。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportSummary {
@@ -229,6 +286,43 @@ mod tests {
         assert_eq!(merged[0].note, "容量", "已有条目不能被导入覆盖");
         assert_eq!(merged[1].command, "du -sh .");
         assert_eq!(merged[2].name, "看进程");
+    }
+
+    #[test]
+    fn placeholders_extracts_unique_names_in_order() {
+        assert_eq!(placeholders("groups <用户名>"), vec!["用户名"]);
+        assert_eq!(
+            placeholders("ssh-copy-id <用户>@<主机>"),
+            vec!["用户", "主机"]
+        );
+        // 同一占位符出现两次只收一个输入框。
+        assert_eq!(placeholders("robocopy <目录> <目录> /E"), vec!["目录"]);
+        assert!(placeholders("df -h").is_empty());
+    }
+
+    #[test]
+    fn placeholders_ignores_shell_redirections() {
+        assert!(placeholders("du -sh * 2>/dev/null | sort -hr").is_empty());
+        assert!(placeholders("grep x < input.txt > output.txt").is_empty());
+        assert!(placeholders("cat <<EOF").is_empty());
+        assert!(placeholders("echo <未闭合").is_empty());
+    }
+
+    #[test]
+    fn fill_placeholders_replaces_all_occurrences() {
+        let values = vec![
+            ("用户".to_string(), "deploy".to_string()),
+            ("主机".to_string(), "10.0.0.1".to_string()),
+        ];
+        assert_eq!(
+            fill_placeholders("ssh-copy-id <用户>@<主机>", &values),
+            "ssh-copy-id deploy@10.0.0.1"
+        );
+        // 值里含尖括号时不再被当成占位符二次替换。
+        let nested = vec![("用户".to_string(), "<主机>".to_string())];
+        assert_eq!(fill_placeholders("echo <用户>", &nested), "echo <主机>");
+        // 没有对应值的占位符原样保留。
+        assert_eq!(fill_placeholders("echo <未知>", &values), "echo <未知>");
     }
 
     #[test]

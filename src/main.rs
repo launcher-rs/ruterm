@@ -101,6 +101,7 @@ actions!(
         ToggleSyncInput,
         BroadcastCommand,
         CancelBroadcast,
+        CancelPlaceholder,
         MacroManager,
         CloseMacroManager,
         ToggleSnippetPanel,
@@ -218,6 +219,8 @@ fn main() {
             KeyBinding::new("ctrl-f", FindInTerminal, None),
             KeyBinding::new("escape", CloseFind, Some("FindBar")),
             KeyBinding::new("escape", CancelBroadcast, Some("BroadcastDialog")),
+            // 命令占位符填写弹窗：Esc 只在弹窗内取消，不影响终端里的 Esc。
+            KeyBinding::new("escape", CancelPlaceholder, Some("PlaceholderDialog")),
             // 文件传输：给当前活动会话开 SFTP 上传 / 下载弹窗。
             // 端口转发：给当前活动会话配置本地监听 → 远端目标。
             KeyBinding::new("ctrl-shift-f", OpenForward, None),

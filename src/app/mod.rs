@@ -122,6 +122,8 @@ pub(crate) struct RuTermApp {
     mirror_tx: tokio::sync::mpsc::UnboundedSender<(usize, InputOrigin, Vec<u8>)>,
     /// 命令广播弹窗（一次性把命令发到所有会话）。
     broadcast: Option<BroadcastState>,
+    /// 命令含 `<占位符>` 时的参数填写弹窗。
+    placeholder_prompt: Option<PlaceholderPrompt>,
     /// 活动会话标签。
     tabs: Vec<SessionTab>,
     /// 当前选中标签 id。
@@ -536,6 +538,7 @@ impl RuTermApp {
             sync_input_notice: false,
             mirror_tx,
             broadcast: None,
+            placeholder_prompt: None,
             tabs: Vec::new(),
             active_tab: None,
             new_host: None,
@@ -1272,6 +1275,7 @@ impl RuTermApp {
             || self.macro_manager.is_some()
             || self.history_manager.is_some()
             || self.broadcast.is_some()
+            || self.placeholder_prompt.is_some()
             || self.show_discovery
     }
 
@@ -1677,6 +1681,10 @@ impl RuTermApp {
         if self.broadcast.is_some() {
             return self.render_broadcast_dialog(cx);
         }
+        // 内置命令 / 片段含 `<占位符>`：先填参数再发送。
+        if self.placeholder_prompt.is_some() {
+            return self.render_placeholder_prompt(cx);
+        }
         div().into_any_element()
     }
 
@@ -1935,6 +1943,7 @@ impl Render for RuTermApp {
             .on_action(cx.listener(Self::toggle_sync_input))
             .on_action(cx.listener(Self::broadcast_command))
             .on_action(cx.listener(Self::cancel_broadcast))
+            .on_action(cx.listener(Self::cancel_placeholder_prompt))
             .on_action(cx.listener(Self::open_macro_manager))
             .on_action(cx.listener(Self::close_macro_manager_action))
             .on_action(cx.listener(Self::toggle_snippet_panel_action))

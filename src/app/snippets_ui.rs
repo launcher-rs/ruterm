@@ -3,7 +3,7 @@
 //! 数据与校验在 `crate::snippets`（含单测）；发送走 `Terminal::input`
 //! （Programmatic，不回流同步输入的镜像中间件）。
 
-use rgpui::input_ui::{Input, InputState};
+use rgpui::input_ui::{Input, InputEvent, InputState};
 use rgpui::prelude::*;
 use rgpui::{
     AnyElement, Button, ButtonVariants, Context, ContextMenuExt, Entity, FontWeight, IconName,
@@ -13,9 +13,9 @@ use rgpui::{
 
 use crate::platform::Platform;
 use crate::snippet_presets::{PRESET_GROUPS, PRESETS};
-use crate::snippets::CommandSnippet;
+use crate::snippets::{CommandSnippet, fill_placeholders, placeholders};
 use crate::tr;
-use crate::{CloseSnippetEditor, ToggleSnippetPanel};
+use crate::{CancelPlaceholder, CloseSnippetEditor, ToggleSnippetPanel};
 
 use super::*;
 
@@ -27,6 +27,28 @@ pub(super) struct SnippetEdit {
     pub(super) command: Entity<InputState>,
     pub(super) note: Entity<InputState>,
     pub(super) error: Option<SharedString>,
+}
+
+/// 带 `<占位符>` 的命令在发送前弹出的参数填写状态。
+pub(super) struct PlaceholderPrompt {
+    /// 原始命令模板，含 `<名字>` 占位符。
+    pub(super) command: String,
+    /// 命令展示名，用于状态栏提示。
+    pub(super) name: SharedString,
+    /// 每个占位符对应一个输入框，顺序与模板中出现顺序一致。
+    pub(super) slots: Vec<PlaceholderSlot>,
+    /// true = 填完补回车执行；false = 只插入命令行。
+    pub(super) run: bool,
+    /// true = 来自内置命令；false = 来自我的片段（状态栏文案不同）。
+    pub(super) builtin: bool,
+    /// 校验 / 提交错误提示。
+    pub(super) error: Option<SharedString>,
+}
+
+/// 一个占位符的输入框：`name` 是不含尖括号的占位符名。
+pub(super) struct PlaceholderSlot {
+    pub(super) name: String,
+    pub(super) input: Entity<InputState>,
 }
 
 impl RuTermApp {
@@ -368,35 +390,148 @@ impl RuTermApp {
     }
 
     /// 插入 / 执行到当前活动会话：插入只写命令文本，执行再补一个回车。
-    pub(super) fn send_snippet(&mut self, index: usize, run: bool, cx: &mut Context<Self>) {
+    pub(super) fn send_snippet(
+        &mut self,
+        index: usize,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(snippet) = self.snippets.get(index).cloned() else {
             return;
         };
-        if !self.send_command_to_terminal(&snippet.command, run, cx) {
-            return;
-        }
-        let key = if run {
-            "已执行片段：{name}"
-        } else {
-            "已插入片段：{name}"
-        };
-        self.status = crate::i18n::translate(cx, key, &[("name", &snippet.name)]);
-        cx.notify();
+        let name = SharedString::from(snippet.name.clone());
+        self.send_command_or_prompt(&snippet.command, name, run, false, window, cx);
     }
 
     /// 插入 / 执行内置命令：命令原样发送，用户可先「存为我的片段」再改参数。
-    pub(super) fn send_preset(&mut self, index: usize, run: bool, cx: &mut Context<Self>) {
+    pub(super) fn send_preset(
+        &mut self,
+        index: usize,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(preset) = crate::snippet_presets::PRESETS.get(index) else {
             return;
         };
         let name = crate::i18n::translate(cx, preset.name, &[]);
-        if !self.send_command_to_terminal(preset.command, run, cx) {
+        self.send_command_or_prompt(preset.command, name, run, true, window, cx);
+    }
+
+    /// 命令含 `<占位符>` 时先弹窗让用户填值；否则按原路径直接插入 / 执行。
+    fn send_command_or_prompt(
+        &mut self,
+        command: &str,
+        name: SharedString,
+        run: bool,
+        builtin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names = placeholders(command);
+        if names.is_empty() {
+            if !self.send_command_to_terminal(command, run, cx) {
+                return;
+            }
+            let key = match (builtin, run) {
+                (true, true) => "已执行内置命令：{name}",
+                (true, false) => "已插入内置命令：{name}",
+                (false, true) => "已执行片段：{name}",
+                (false, false) => "已插入片段：{name}",
+            };
+            self.status = crate::i18n::translate(cx, key, &[("name", name.as_ref())]);
+            cx.notify();
             return;
         }
-        let key = if run {
-            "已执行内置命令：{name}"
-        } else {
-            "已插入内置命令：{name}"
+        self.open_placeholder_prompt(command, name, run, builtin, window, cx);
+    }
+
+    /// 打开占位符填写弹窗：每个占位符一个输入框，第一个自动聚焦。
+    fn open_placeholder_prompt(
+        &mut self,
+        command: &str,
+        name: SharedString,
+        run: bool,
+        builtin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut slots = Vec::new();
+        for slot_name in placeholders(command) {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(slot_name.clone()));
+            // 回车提交整张表单；Shift+Enter 留给多行输入（本弹窗都是单行）。
+            cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.commit_placeholder_prompt(cx);
+                }
+            })
+            .detach();
+            slots.push(PlaceholderSlot {
+                name: slot_name,
+                input,
+            });
+        }
+        if let Some(first) = slots.first() {
+            first.input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        self.placeholder_prompt = Some(PlaceholderPrompt {
+            command: command.to_string(),
+            name,
+            slots,
+            run,
+            builtin,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Esc：放弃填写，回到终端。
+    pub(super) fn cancel_placeholder_prompt(
+        &mut self,
+        _: &CancelPlaceholder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder_prompt = None;
+        if let Some(view) = self.active_terminal_view() {
+            view.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 提交：校验所有占位符都已填写，替换后送入终端。
+    fn commit_placeholder_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.placeholder_prompt.as_ref() else {
+            return;
+        };
+        let mut values = Vec::with_capacity(prompt.slots.len());
+        for slot in &prompt.slots {
+            let value = slot.input.read(cx).value().trim().to_string();
+            if value.is_empty() {
+                self.status = tr!(cx, "请填写所有参数后再发送");
+                if let Some(prompt) = self.placeholder_prompt.as_mut() {
+                    prompt.error = Some(tr!(cx, "带 <...> 的占位符都需要填写"));
+                }
+                cx.notify();
+                return;
+            }
+            values.push((slot.name.clone(), value));
+        }
+        let command = fill_placeholders(&prompt.command, &values);
+        let run = prompt.run;
+        let name = prompt.name.clone();
+        let builtin = prompt.builtin;
+        // 先释放 prompt 的不可变借用：send_command_to_terminal 需要 &mut self。
+        self.placeholder_prompt = None;
+        if !self.send_command_to_terminal(&command, run, cx) {
+            return;
+        }
+        let key = match (builtin, run) {
+            (true, true) => "已执行内置命令：{name}",
+            (true, false) => "已插入内置命令：{name}",
+            (false, true) => "已执行片段：{name}",
+            (false, false) => "已插入片段：{name}",
         };
         self.status = crate::i18n::translate(cx, key, &[("name", name.as_ref())]);
         cx.notify();
@@ -455,6 +590,143 @@ impl RuTermApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.commit_snippet_edit(window, cx);
                             })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 占位符填写弹窗：命令含 `<...>` 时先填参数，再插入或执行。
+    pub(super) fn render_placeholder_prompt(&self, cx: &Context<Self>) -> AnyElement {
+        let pal = self.palette(cx);
+        let Some(prompt) = self.placeholder_prompt.as_ref() else {
+            return div().into_any_element();
+        };
+        let title = tr!(cx, "填写命令参数");
+        let action_label = if prompt.run {
+            tr!(cx, "执行")
+        } else {
+            tr!(cx, "插入")
+        };
+        let error = prompt.error.clone().unwrap_or_default();
+
+        let mut fields = v_flex().gap_2().w_full();
+        for slot in &prompt.slots {
+            fields = fields.child(
+                v_flex()
+                    .gap_1()
+                    .w_full()
+                    .child(div().text_sm().child(slot.name.clone()))
+                    .child(styled_input(Input::new(&slot.input), &pal)),
+            );
+        }
+
+        v_flex()
+            .id("placeholder-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .items_center()
+            .justify_center()
+            .bg(rgpui::hsla(0.0, 0.0, 0.0, 0.45))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                v_flex()
+                    .id("placeholder-dialog")
+                    .key_context("PlaceholderDialog")
+                    .w(px(460.0))
+                    .max_h(px(620.0))
+                    .gap_3()
+                    .p_5()
+                    .rounded(px(8.0))
+                    .bg(pal.card_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .shadow_md()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight(600.0))
+                                    .child(title),
+                            )
+                            .child(
+                                Button::new("close-placeholder")
+                                    .label("×")
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_placeholder_prompt(
+                                            &CancelPlaceholder,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child(prompt.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child(prompt.command.clone()),
+                            ),
+                    )
+                    .child(div().h_px().bg(pal.border))
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .child(fields),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(tr!(cx, "回车确认，Esc 取消")),
+                    )
+                    .when(!error.is_empty(), |this| {
+                        this.child(div().text_sm().text_color(pal.danger).child(error))
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                Button::new("placeholder-submit")
+                                    .label(action_label)
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_placeholder_prompt(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("placeholder-cancel")
+                                    .label(tr!(cx, "取消"))
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_placeholder_prompt(
+                                            &CancelPlaceholder,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
@@ -784,8 +1056,8 @@ impl RuTermApp {
             .hover(|style| style.bg(pal.card_hover))
             .cursor_pointer()
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.send_preset(index, false, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.send_preset(index, false, window, cx);
             }))
             .context_menu(move |menu, _, cx| {
                 let insert = menu_entity.clone();
@@ -798,8 +1070,8 @@ impl RuTermApp {
                         None,
                         false,
                         false,
-                        move |this, _, cx| {
-                            this.send_preset(index, false, cx);
+                        move |this, window, cx| {
+                            this.send_preset(index, false, window, cx);
                         },
                     ))
                     .item(
@@ -809,8 +1081,8 @@ impl RuTermApp {
                             Some(IconName::Play),
                             false,
                             false,
-                            move |this, _, cx| {
-                                this.send_preset(index, true, cx);
+                            move |this, window, cx| {
+                                this.send_preset(index, true, window, cx);
                             },
                         )
                         .disabled(!can_send),
@@ -860,8 +1132,8 @@ impl RuTermApp {
                                 cx.stop_propagation();
                             }),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send_preset(index, true, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.send_preset(index, true, window, cx);
                         })),
                 )
             })
@@ -899,8 +1171,8 @@ impl RuTermApp {
             .hover(|style| style.bg(pal.card_hover))
             .cursor_pointer()
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.send_snippet(index, false, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.send_snippet(index, false, window, cx);
             }))
             .context_menu(move |menu, _, cx| {
                 let insert = menu_entity.clone();
@@ -914,8 +1186,8 @@ impl RuTermApp {
                         None,
                         false,
                         false,
-                        move |this, _, cx| {
-                            this.send_snippet(index, false, cx);
+                        move |this, window, cx| {
+                            this.send_snippet(index, false, window, cx);
                         },
                     ))
                     .item(
@@ -925,8 +1197,8 @@ impl RuTermApp {
                             Some(IconName::Play),
                             false,
                             false,
-                            move |this, _, cx| {
-                                this.send_snippet(index, true, cx);
+                            move |this, window, cx| {
+                                this.send_snippet(index, true, window, cx);
                             },
                         )
                         .disabled(!can_send),
@@ -986,8 +1258,8 @@ impl RuTermApp {
                                 cx.stop_propagation();
                             }),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send_snippet(index, true, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.send_snippet(index, true, window, cx);
                         })),
                 )
             })
