@@ -27,17 +27,31 @@ pub(super) const UI_THEME_PRESETS: &[&str] = &[
 
 /// 把持久化的主题标识套到全局 `Theme`：旧版 `"dark"` / `"light"` 走默认主题，
 /// 其余按命名主题查找，找不到时回落到默认暗色。
+///
+/// 默认主题也走 `apply_named("Default Light" / "Default Dark")` 而不是
+/// `Theme::change(ThemeMode::*)`：rgpui 的 `apply_named` 会把命名主题写进
+/// `Theme::light_theme` / `dark_theme` 槽位，而 `Theme::change` 只重放槽位，
+/// 因此先选过某个亮色（或暗色）命名主题后，再点「默认亮色」（「默认暗色」）
+/// 会停在那个命名主题上切不过来。`apply_named` 会同时把槽位复位为默认配置。
 pub(crate) fn apply_ui_theme_name(name: &str, window: Option<&mut Window>, cx: &mut App) {
-    match name.trim() {
-        "light" => Theme::change(ThemeMode::Light, window, cx),
-        "dark" | "" => Theme::change(ThemeMode::Dark, window, cx),
-        other => {
-            if ThemeRegistry::global(cx).themes().contains_key(other) {
-                Theme::apply_named(other, window, cx);
+    let name = match name.trim() {
+        "light" => "Default Light",
+        "dark" | "" => "Default Dark",
+        other => other,
+    };
+    if ThemeRegistry::global(cx).themes().contains_key(name) {
+        Theme::apply_named(name, window, cx);
+    } else {
+        // 注册表尚未就绪或自定义主题失效时的兜底。
+        Theme::change(
+            if name == "Default Light" {
+                ThemeMode::Light
             } else {
-                Theme::change(ThemeMode::Dark, window, cx);
-            }
-        }
+                ThemeMode::Dark
+            },
+            window,
+            cx,
+        );
     }
 }
 
