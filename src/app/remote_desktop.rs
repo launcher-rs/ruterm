@@ -53,6 +53,8 @@ pub(super) struct DesktopPrefill {
     pub(super) port: u16,
     pub(super) username: String,
     pub(super) domain: String,
+    /// 已保存主机的展示名：标签标题优先用它，与 SSH 会话保持一致。
+    pub(super) display_name: Option<String>,
     /// 来源已保存主机 id：保存时原位更新，避免重复建条目。
     pub(super) saved_host: Option<i64>,
     /// 打开即连接（已保存主机），不再停在完整表单。
@@ -64,6 +66,9 @@ pub(super) struct DesktopTab {
     /// 最近一次连接的地址参数（重试与工具条展示用）。
     pub(super) host: String,
     pub(super) port: u16,
+    /// 已保存主机的展示名：标签标题优先用它，未填写时才退回 `host:port`。
+    /// 用户在表单里改了地址 / 端口后会清空，避免继续挂着旧名字。
+    pub(super) display_name: Option<SharedString>,
     /// 表单里选的协议（VNC / RDP）。
     pub(super) protocol: Protocol,
     /// 来源已保存主机 id（右键「编辑」/主机行点开时回填），保存时原位更新。
@@ -149,6 +154,11 @@ impl DesktopTab {
         }
     }
 
+    /// 标签标题：已保存主机用展示名，其余（发现 / 表单新建）用 `host:port`。
+    pub(super) fn tab_title(&self) -> SharedString {
+        desktop_title(self.display_name.as_ref(), &self.host, self.port)
+    }
+
     fn clear_buttons(&mut self) {
         self.buttons = 0;
     }
@@ -159,6 +169,13 @@ fn release_desktop_clipboard(desktop: &mut DesktopTab) {
     if let Some(token) = desktop.clipboard_token.take() {
         ironrdp_cliprdr_native::release_clipboard_session(token);
     }
+}
+
+/// 远程桌面标签标题：已保存主机用展示名，没填名字才退回 `host:port`。
+fn desktop_title(display_name: Option<&SharedString>, host: &str, port: u16) -> SharedString {
+    display_name
+        .cloned()
+        .unwrap_or_else(|| SharedString::from(host_port(host, port)))
 }
 
 /// 一次拖放上传的进度（进度条画在画面右下角）。
@@ -195,6 +212,7 @@ impl RuTermApp {
                 port,
                 username: String::new(),
                 domain: String::new(),
+                display_name: None,
                 saved_host: None,
                 auto_connect: false,
             }),
@@ -227,6 +245,19 @@ impl RuTermApp {
                 port: host.port,
                 username,
                 domain,
+                // 与侧栏标题同一口径：端点展示名优先，没填则用机器名，
+                // 两者都空时才回落到 host:port。
+                display_name: {
+                    let name = if host.name.trim().is_empty() {
+                        self.machines
+                            .get(host.machine_id)
+                            .map(|machine| machine.name.clone())
+                            .unwrap_or_default()
+                    } else {
+                        host.name.clone()
+                    };
+                    (!name.trim().is_empty()).then_some(name)
+                },
                 // 降级模式没有稳定主键（全为 0），不按 id 回写，避免更新错行。
                 saved_host: (host.id != 0).then_some(host.id),
                 auto_connect: true,
@@ -264,6 +295,11 @@ impl RuTermApp {
             .unwrap_or_default();
         let saved_host = prefill.as_ref().and_then(|prefill| prefill.saved_host);
         let auto_connect = prefill.as_ref().is_some_and(|prefill| prefill.auto_connect);
+        let display_name = prefill
+            .as_ref()
+            .and_then(|prefill| prefill.display_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .map(SharedString::from);
         // 已保存主机回填原分组；新建默认未分组。
         let group = saved_host
             .and_then(|id| self.sidebar.group_of(id))
@@ -329,6 +365,7 @@ impl RuTermApp {
         let desktop = DesktopTab {
             host: prefilled_host.clone().unwrap_or_default(),
             port: port_text.parse::<u16>().unwrap_or(protocol.default_port()),
+            display_name: display_name.clone(),
             protocol,
             saved_host,
             direct: auto_connect,
@@ -369,16 +406,19 @@ impl RuTermApp {
             clipboard_token: None,
             _focus_out: Some(focus_out),
         };
-        // 直连标签开局就带地址，别在等密码时还写着泛泛的「远程桌面」。
+        // 直连标签开局就带名字（已保存主机）或地址，别在等密码时还写着泛泛的「远程桌面」。
         let initial_title = if auto_connect {
-            prefilled_host
-                .as_deref()
-                .filter(|host| !host.is_empty())
-                .map(|host| {
-                    SharedString::from(host_port(
-                        host,
-                        port_text.parse::<u16>().unwrap_or(protocol.default_port()),
-                    ))
+            display_name
+                .or_else(|| {
+                    prefilled_host
+                        .as_deref()
+                        .filter(|host| !host.is_empty())
+                        .map(|host| {
+                            SharedString::from(host_port(
+                                host,
+                                port_text.parse::<u16>().unwrap_or(protocol.default_port()),
+                            ))
+                        })
                 })
                 .unwrap_or_else(|| tr!(cx, "远程桌面"))
         } else {
@@ -601,6 +641,10 @@ impl RuTermApp {
         {
             desktop.username = username.clone();
             desktop.domain = domain.clone();
+            // 表单里改了地址 / 端口就不再是原主机，标题不能继续挂着旧展示名。
+            if host != desktop.host || port != desktop.port {
+                desktop.display_name = None;
+            }
             desktop.form_error = None;
         }
         // 密码框留空且是已保存主机：沿用凭据库里的密码。这样「修改参数」只改
@@ -1047,8 +1091,15 @@ impl RuTermApp {
         cx: &mut Context<Self>,
     ) {
         let addr = host_port(&host, port);
-        let title = SharedString::from(addr.clone());
-        // 标题从「远程桌面」换成真实地址时重新取号：只有同地址的标签才编号。
+        // 已保存主机沿用展示名（未改地址时），其余用真实地址；与 SSH 标签口径一致。
+        let title = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.desktop.as_ref())
+            .map(DesktopTab::tab_title)
+            .unwrap_or_else(|| SharedString::from(addr.clone()));
+        // 标题从「远程桌面」换成真实地址 / 展示名时重新取号：只有同名标签才编号。
         let title_ordinal = self
             .tabs
             .iter()
@@ -1357,8 +1408,8 @@ impl RuTermApp {
             .iter()
             .find(|tab| tab.id == id)
             .and_then(|tab| tab.desktop.as_ref())
-            .map(|desktop| SharedString::from(host_port(&desktop.host, desktop.port)));
-        // 标题从「远程桌面」换成真实地址时重新取号：只有同地址的标签才编号。
+            .map(DesktopTab::tab_title);
+        // 标题从「远程桌面」换成真实地址 / 展示名时重新取号：只有同名标签才编号。
         let title_ordinal = title.as_ref().and_then(|title| {
             self.tabs
                 .iter()
@@ -3580,6 +3631,19 @@ mod tests {
         // 展示时 IPv6 字面量补回方括号，IPv4 / 域名保持原样。
         assert_eq!(host_port("::1", 5902), "[::1]:5902");
         assert_eq!(host_port("example.com", 5900), "example.com:5900");
+    }
+
+    #[test]
+    fn desktop_tab_title_prefers_display_name() {
+        let name = SharedString::from("Windows虚拟机");
+        assert_eq!(
+            desktop_title(Some(&name), "172.20.103.33", 3389).to_string(),
+            "Windows虚拟机"
+        );
+        assert_eq!(
+            desktop_title(None, "172.20.103.33", 3389).to_string(),
+            "172.20.103.33:3389"
+        );
     }
 
     #[test]

@@ -759,35 +759,65 @@ impl RuTermApp {
                             ),
                     )
                     .when(editing, |this| {
+                        // 侧边栏默认宽度有限：三个端口/主机输入框横排会把「远端主机」
+                        // 挤成一条缝。这里改成两列端口 + 整行主机，备注名独占一行，
+                        // 并给整块表单加边框与底色，和规则列表区分开。
+                        let listen_width = if is_dynamic { px(140.0) } else { px(96.0) };
                         this.child(
-                            h_flex()
+                            v_flex()
+                                .w_full()
                                 .gap_2()
-                                .items_end()
-                                .child(local_button)
-                                .child(remote_button)
-                                .child(dynamic_button)
+                                .p_3()
+                                .bg(pal.card_bg)
+                                .border_1()
+                                .border_color(pal.input_border)
+                                .rounded(px(6.0))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(local_button)
+                                        .child(remote_button)
+                                        .child(dynamic_button),
+                                )
                                 .child(
                                     v_flex()
-                                        .flex_1()
+                                        .w_full()
                                         .gap_1()
                                         .child(div().text_sm().child(tr!(cx, "名称")))
                                         .child(styled_input(Input::new(&dialog.name), &pal)),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
+                                )
                                 .child(
-                                    v_flex()
-                                        .w(px(130.0))
-                                        .gap_1()
-                                        .child(div().text_sm().child(listen_label))
-                                        .child(styled_input(Input::new(&dialog.listen_port), &pal)),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_end()
+                                        .child(
+                                            v_flex()
+                                                .w(listen_width)
+                                                .gap_1()
+                                                .child(div().text_sm().child(listen_label))
+                                                .child(styled_input(
+                                                    Input::new(&dialog.listen_port),
+                                                    &pal,
+                                                )),
+                                        )
+                                        .when(!is_dynamic, |this| {
+                                            this.child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(div().text_sm().child(port_label))
+                                                    .child(styled_input(
+                                                        Input::new(&dialog.target_port),
+                                                        &pal,
+                                                    )),
+                                            )
+                                        }),
                                 )
                                 .when(!is_dynamic, |this| {
                                     this.child(
                                         v_flex()
-                                            .flex_1()
+                                            .w_full()
                                             .gap_1()
                                             .child(div().text_sm().child(host_label))
                                             .child(styled_input(
@@ -795,62 +825,56 @@ impl RuTermApp {
                                                 &pal,
                                             )),
                                     )
-                                    .child(
-                                        v_flex()
-                                            .w(px(130.0))
-                                            .gap_1()
-                                            .child(div().text_sm().child(port_label))
-                                            .child(styled_input(
-                                                Input::new(&dialog.target_port),
-                                                &pal,
-                                            )),
-                                    )
-                                }),
-                        )
-                        .child(div().text_xs().text_color(pal.muted).child(hint))
-                        .when_some(dialog.error.clone(), |this, error| {
-                            this.child(div().text_sm().text_color(pal.danger).child(error))
-                        })
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .items_center()
+                                })
+                                .child(div().text_xs().text_color(pal.muted).child(hint))
+                                .when_some(dialog.error.clone(), |this, error| {
+                                    this.child(div().text_sm().text_color(pal.danger).child(error))
+                                })
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .gap_3()
                                         .items_center()
-                                        .child(forward_switch(
-                                            "forward-auto-start".to_string(),
-                                            auto_start,
-                                            &pal,
-                                            {
-                                                let entity = entity.clone();
-                                                move |_, _, cx| {
-                                                    let on = !auto_start;
-                                                    entity.update(cx, |this, cx| {
-                                                        this.set_forward_auto_start(on, cx);
-                                                    });
-                                                }
-                                            },
-                                        ))
-                                        .child(div().text_sm().child(tr!(cx, "连接时自动开启"))),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new("forward-cancel")
-                                        .label(tr!(cx, "取消"))
-                                        .ghost()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_forward_editing(false, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("forward-save")
-                                        .label(tr!(cx, "保存规则"))
-                                        .primary()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_forward(cx);
-                                        })),
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(forward_switch(
+                                                    "forward-auto-start".to_string(),
+                                                    auto_start,
+                                                    &pal,
+                                                    {
+                                                        let entity = entity.clone();
+                                                        move |_, _, cx| {
+                                                            let on = !auto_start;
+                                                            entity.update(cx, |this, cx| {
+                                                                this.set_forward_auto_start(on, cx);
+                                                            });
+                                                        }
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .child(tr!(cx, "连接时自动开启")),
+                                                ),
+                                        )
+                                        .child(div().flex_1())
+                                        .child(
+                                            Button::new("forward-cancel")
+                                                .label(tr!(cx, "取消"))
+                                                .ghost()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_forward_editing(false, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("forward-save")
+                                                .label(tr!(cx, "保存规则"))
+                                                .primary()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_forward(cx);
+                                                })),
+                                        ),
                                 ),
                         )
                     })
