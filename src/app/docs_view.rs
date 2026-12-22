@@ -59,6 +59,10 @@ const DOCS: &[DocEntry] = &[
         title: "出站代理与服务器配置",
         source: include_str!("../../docs/outbound-proxy.md"),
     },
+    DocEntry {
+        title: "旧版本升级与数据迁移指南",
+        source: include_str!("../../docs/upgrade-0.3.0.md"),
+    },
 ];
 
 /// 文档窗口根视图。

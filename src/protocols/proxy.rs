@@ -488,6 +488,32 @@ mod tests {
     }
 
     #[test]
+    fn apply_passwords_keeps_legacy_plaintext_when_sealed_table_missing() {
+        // 旧库 settings.network 里带明文密码，但 proxy_secrets  decrypt 失败/尚未建表：
+        // 不能把内存里的密码抹掉，否则自动迁移会把用户密码静默丢掉。
+        let legacy = r#"{"enabled":true,"proxy":{"kind":"http","host":"px.example","port":8080,"username":"u","password":"legacy-pw"}}"#;
+        let mut prefs = NetworkPrefs::from_json(legacy);
+        assert_eq!(
+            prefs.password_map().get(&1).map(String::as_str),
+            Some("legacy-pw")
+        );
+        prefs.apply_passwords(&std::collections::BTreeMap::new());
+        assert_eq!(
+            prefs.password_map().get(&1).map(String::as_str),
+            Some("legacy-pw")
+        );
+        // 一旦密文表有对应档案，则以密文表为准（例如用户改过密码）。
+        prefs.apply_passwords(&std::collections::BTreeMap::from([(
+            1,
+            "new-pw".to_string(),
+        )]));
+        assert_eq!(
+            prefs.password_map().get(&1).map(String::as_str),
+            Some("new-pw")
+        );
+    }
+
+    #[test]
     fn legacy_network_prefs_migrates_to_profile() {
         let legacy = r#"{"enabled":true,"proxy":{"kind":"http","host":"legacy.example","port":3128,"username":"u","password":"p"}}"#;
         let prefs = NetworkPrefs::from_json(legacy);

@@ -451,10 +451,16 @@ impl NetworkPrefs {
             .collect()
     }
 
-    /// 把解密后的代理密码回填到内存档案；缺失的档案保持空密码。
+    /// 把解密后的代理密码回填到内存档案。
+    ///
+    /// 只覆盖密文表里实际存在的档案 id：缺失时保留原值。这样旧版 `settings.network`
+    /// 里的明文密码在 `proxy_secrets` 读取失败 / 尚未建表时不会被抹掉，仍有机会
+    /// 在开库迁移时补写进加密表，而不是静默丢失。
     pub fn apply_passwords(&mut self, secrets: &BTreeMap<i64, String>) {
         for profile in &mut self.proxies {
-            profile.password = secrets.get(&profile.id).cloned().unwrap_or_default();
+            if let Some(password) = secrets.get(&profile.id) {
+                profile.password = password.clone();
+            }
         }
     }
 

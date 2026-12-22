@@ -1287,31 +1287,62 @@ pub async fn migrate_legacy(
         }
     }
 
-    // settings.json：theme / status_bar / terminal / session → Setting
+    // settings.json：全部偏好键迁入 Setting 表，库内已有值优先（绝不覆盖用户在新版
+    // 里改过的设置），只补缺失的键。这样从 v0.1.x / v0.2.0 直接升级也不会丢
+    // 侧边栏分组、跳板机、端口转发、宏、片段、命令历史、本机文件页等偏好。
     let settings_path = mode.legacy_path(crate::paths::LEGACY_SETTINGS_FILE);
     if settings_path.exists() {
-        // 读失败 / 解析失败时保留原文件（不改名归档）：改了名下次启动就
-        // 再也不会尝试迁移，用户的主题与偏好会静默丢掉。
+        // 读失败 / 解析失败 / 任一关键写入失败时保留原文件（不改名归档）：
+        // 改了名下次启动就再也不会尝试迁移，用户的主题与偏好会静默丢掉。
         let imported = match std::fs::read_to_string(&settings_path) {
             Ok(text) => match serde_json::from_str::<crate::sessions::Settings>(&text) {
                 Ok(settings) => {
+                    let mut entries: Vec<(&str, String)> = vec![
+                        ("status_bar", settings.status_bar),
+                        ("terminal", settings.terminal),
+                        ("session", settings.session),
+                        ("sidebar", settings.sidebar),
+                        ("local_shells", settings.local_shells),
+                        ("forwards", settings.forwards),
+                        ("jumps", settings.jumps),
+                        ("machines", settings.machines),
+                        ("protocols", settings.protocols),
+                        ("host_extras", settings.host_extras),
+                        ("macros", settings.macros),
+                        ("snippets", settings.snippets),
+                        ("history", settings.history),
+                        ("local_files", settings.local_files),
+                        ("update", settings.update),
+                        ("network", settings.network),
+                    ];
                     // 空 theme 不可写入：解锁后的回填逻辑用 `theme != "light"` 判明暗，
                     // 空串会被判成暗色，覆盖 theme.txt 里用户刚选的亮色。空值视为未设置。
-                    if !settings.theme.is_empty() {
-                        vault.set_setting("theme", &settings.theme).await?;
+                    if !settings.theme.trim().is_empty() {
+                        entries.push(("theme", settings.theme.trim().to_string()));
                     }
-                    for (key, value) in [
-                        ("status_bar", &settings.status_bar),
-                        ("terminal", &settings.terminal),
-                        ("session", &settings.session),
-                        ("local_shells", &settings.local_shells),
-                        ("update", &settings.update),
-                    ] {
-                        if !value.is_empty() {
-                            vault.set_setting(key, value).await?;
+                    if settings.tray {
+                        entries.push(("tray", "1".to_string()));
+                    }
+                    let mut all_ok = true;
+                    for (key, value) in entries {
+                        if value.is_empty() {
+                            continue;
+                        }
+                        match vault.setting(key).await {
+                            Ok(Some(existing)) if !existing.is_empty() => continue,
+                            Ok(_) => {
+                                if let Err(error) = vault.set_setting(key, &value).await {
+                                    log::error!("迁移旧设置 {key} 失败，保留原文件待重试: {error}");
+                                    all_ok = false;
+                                }
+                            }
+                            Err(error) => {
+                                log::error!("读取库内设置 {key} 失败，保留原文件待重试: {error}");
+                                all_ok = false;
+                            }
                         }
                     }
-                    true
+                    all_ok
                 }
                 Err(error) => {
                     log::error!("旧 settings.json 解析失败，保留原文件待下次重试: {error}");
@@ -1817,7 +1848,7 @@ mod tests {
         }
         std::fs::write(
             dir.join(crate::paths::LEGACY_SETTINGS_FILE),
-            r#"{"theme":"light"}"#,
+            r#"{"theme":"light","sidebar":"{\"groups\":[]}","forwards":"[1]","jumps":"{\"1\":2}","protocols":"{\"3\":\"Telnet\"}","macros":"[{\"name\":\"m\"}]","snippets":"[{\"name\":\"s\"}]","history":"[\"ls\"]","local_files":"{\"show_hidden\":true}","tray":true,"network":"{\"enabled\":true,\"proxy\":{\"kind\":\"socks5\",\"host\":\"px.example\",\"port\":1080,\"password\":\"legacy-pw\"}}"}"#,
         )
         .unwrap();
         std::fs::write(
@@ -1830,6 +1861,8 @@ mod tests {
         let vault = Vault::open(&mode, hexkey.clone(), rt.clone())
             .await
             .unwrap();
+        // 库内已有值优先：模拟用户已在新版里改过终端外观，旧 settings.json 不得覆盖。
+        vault.set_setting("terminal", "NEW-TERMINAL").await.unwrap();
         let migrated = migrate_legacy(&vault, &mode, &hexkey).await.unwrap();
         assert!(migrated);
 
@@ -1846,6 +1879,32 @@ mod tests {
             vault.setting("theme").await.unwrap().as_deref(),
             Some("light")
         );
+        assert_eq!(
+            vault.setting("terminal").await.unwrap().as_deref(),
+            Some("NEW-TERMINAL"),
+            "旧 settings.json 不得覆盖库内已有设置"
+        );
+        for (key, expected) in [
+            ("sidebar", r#"{"groups":[]}"#),
+            ("forwards", "[1]"),
+            ("jumps", r#"{"1":2}"#),
+            ("protocols", r#"{"3":"Telnet"}"#),
+            ("macros", r#"[{"name":"m"}]"#),
+            ("snippets", r#"[{"name":"s"}]"#),
+            ("history", r#"["ls"]"#),
+            ("local_files", r#"{"show_hidden":true}"#),
+            ("tray", "1"),
+            (
+                "network",
+                r#"{"enabled":true,"proxy":{"kind":"socks5","host":"px.example","port":1080,"password":"legacy-pw"}}"#,
+            ),
+        ] {
+            assert_eq!(
+                vault.setting(key).await.unwrap().as_deref(),
+                Some(expected),
+                "旧 settings.json 的 {key} 未迁入库"
+            );
+        }
         let trust = vault
             .check_or_record_known_host("[old.example.com]:22", "deadbeef", "ssh-ed25519")
             .await
