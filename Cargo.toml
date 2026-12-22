@@ -19,7 +19,9 @@ rgpui-markdown = "1.9.0"
 # 检查更新组件：版本比较 / 镜像回退 / 分块下载 / 解压落地都在扩展库里，
 # 项目侧只做菜单、对话框、偏好与状态栏编排（用法参考 launcher-rs/rumark）。
 rgpui-extra = { version = "0.2.0", features = ["ui"] }
-russh = { version = "0.66", default-features = false, features = ["flate2", "ring", "rsa"] }
+# key-encryption：OPENSSH 加密私钥（aes256-ctr / bcrypt）解密能力，0.66 起为独立 feature，
+# default-features=false 时必须显式开启，否则加密私钥一律返回 KeyIsEncrypted。
+russh = { version = "0.66", default-features = false, features = ["flate2", "ring", "rsa", "key-encryption"] }
 russh-sftp = "4"
 zmodem2 = "0.7.3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "net", "io-util", "time", "fs"] }

@@ -1933,6 +1933,14 @@ async fn authenticate(handle: &mut Handle<SshTerminalHandler>, target: &SshTarge
             Err(russh::keys::Error::KeyIsEncrypted) if target.passphrase.is_none() => {
                 return Err(PassphraseRequired.into());
             }
+            // 已带口令仍报 KeyIsEncrypted：是当前构建缺少加密私钥支持或密钥格式不受支持，
+            // 并非口令被服务器拒绝。绝不能挂 SecretRejected，否则 UI 会误把库里正确的
+            // 私钥口令清掉（russh 0.66 漏开 key-encryption 时正是踩了这个坑）。
+            Err(russh::keys::Error::KeyIsEncrypted) => {
+                return Err(anyhow::anyhow!(
+                    "内嵌私钥已加密，但当前版本无法解密：请确认构建已启用加密私钥支持，或改用未加密私钥 / 密码认证"
+                ));
+            }
             Err(error) => {
                 let context = if target.passphrase.is_some() {
                     "内嵌私钥口令解密失败（口令可能不正确）"
@@ -1955,6 +1963,12 @@ async fn authenticate(handle: &mut Handle<SshTerminalHandler>, target: &SshTarge
             // 密钥有口令但本次没带：以专用错误上抛，UI 弹口令窗而不是连接失败一闪而过。
             Err(russh::keys::Error::KeyIsEncrypted) if target.passphrase.is_none() => {
                 return Err(PassphraseRequired.into());
+            }
+            Err(russh::keys::Error::KeyIsEncrypted) => {
+                return Err(anyhow::anyhow!(
+                    "私钥 {} 已加密，但当前版本无法解密：请确认构建已启用加密私钥支持或换用未加密私钥",
+                    path.display()
+                ));
             }
             Err(error) => {
                 let context = if target.passphrase.is_some() {
@@ -2268,5 +2282,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 回归测试：russh 0.66 起加密私钥能力拆成独立 feature `key-encryption`，
+    /// `default-features = false` 漏开时 `decode_secret_key` 会无视正确口令直接报
+    /// `KeyIsEncrypted`，进而被误判为 SecretRejected 清掉库里正确的口令。
+    /// 这把密钥是专门用 ssh-keygen 生成的测试密钥，不含任何真实凭据。
+    #[test]
+    fn encrypted_openssh_private_key_decodes_with_passphrase() {
+        const ENCRYPTED_KEY: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABARKb6cQ2
+NoON6+2rvWb42BAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAICzegwRwMK2/3QnP
+3BTa4VFNzjLtceKmwOlGOigfK/q5AAAAoKTbGL5IEBFmq3q1FmjjSJocaQqjuhwV766LgY
+/WxclnkGwM9tIzRx7xXAKNqH7sNh78syB7le3oRpPVeKDRqxjtQetXW3Z11Lh/Ics1AGY4
+6k1el5pCO8Ri5WnOwtL8kTCKmEKVv+HK0UuILhHSrNxKgBng0tZ3yqDlgKrUuYUmSD6YNX
+kWKjVoLgxIYwqMqspHxyHDRlKHlKkelemZqf8=
+-----END OPENSSH PRIVATE KEY-----";
+        assert!(russh::keys::decode_secret_key(ENCRYPTED_KEY, None).is_err());
+        russh::keys::decode_secret_key(ENCRYPTED_KEY, Some("test-passphrase"))
+            .expect("加密私钥必须能用正确口令解开（检查 russh 的 key-encryption feature）");
+        assert!(russh::keys::decode_secret_key(ENCRYPTED_KEY, Some("wrong-passphrase")).is_err());
     }
 }
