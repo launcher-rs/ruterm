@@ -388,6 +388,19 @@ impl RuTermApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let mode = StorageMode::detect();
+        // 任何开库 / 迁移写入之前先做自动升级快照：不依赖用户手工备份。
+        // 失败只提示、不阻断启动（旧文件迁移仍会保留 .migrated 现场），下次启动重试。
+        let backup_status = match crate::support::upgrade_backup::auto_backup_before_upgrade(
+            &mode,
+            env!("CARGO_PKG_VERSION"),
+        ) {
+            Ok(()) => tr!(cx, "就绪"),
+            Err(error) => tr!(
+                cx,
+                "自动备份失败，下次启动会自动重试：{error}",
+                error = error
+            ),
+        };
         let store = SessionStore::new(&mode);
         // 上次进程崩溃 / 断电遗留下的「打开远端文件」副本目录，此时清掉
         // （新进程不可能还有属于自己未删的副本目录）。
@@ -583,7 +596,7 @@ impl RuTermApp {
             password_cache: HashMap::new(),
             inline_keys: HashMap::new(),
             next_id: 0,
-            status: tr!(cx, "就绪"),
+            status: backup_status,
             status_bar,
             readout_seen: None,
             terminal,

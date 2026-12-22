@@ -1258,5 +1258,6 @@
  "正在使用的 {n} 台主机将回退为跟随默认代理。": "{n} host(s) currently using it will fall back to Follow default.",
  "删除后不可恢复。": "This cannot be undone.",
  "密码加密保存在本地凭据库，不回显到明文配置。": "The password is stored encrypted in the local vault and never written to plaintext config.",
- "未启用凭据库：密码仅本次运行有效，不会明文写入磁盘。": "Vault disabled: the password is only valid for this run and is never written to disk in plaintext."
+ "未启用凭据库：密码仅本次运行有效，不会明文写入磁盘。": "Vault disabled: the password is only valid for this run and is never written to disk in plaintext.",
+ "自动备份失败，下次启动会自动重试：{error}": "Automatic backup failed; it will be retried on next launch: {error}"
 }

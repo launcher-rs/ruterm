@@ -5,3 +5,4 @@ pub(crate) mod instance;
 pub(crate) mod paths;
 pub(crate) mod platform;
 pub(crate) mod update;
+pub(crate) mod upgrade_backup;
