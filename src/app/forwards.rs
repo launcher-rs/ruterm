@@ -197,9 +197,24 @@ impl RuTermApp {
         cx.notify();
     }
 
-    /// 关闭转发表单；已开启的转发继续在后台工作，可在再次打开时停止。
+    /// 关闭转发面板：收起边栏（不再留一个空白的「转发」页）；
+    /// 已开启的转发继续在后台工作，导航角标可见，再次打开面板即可停止。
     pub(super) fn close_forward(&mut self, cx: &mut Context<Self>) {
-        self.forward = None;
+        if self.sidebar_visible(cx) {
+            let pane = Self::SIDEBAR_PANE;
+            self.split_state
+                .update(cx, |state, cx| state.collapse(pane, cx));
+        }
+        let active_count = self
+            .forward
+            .as_ref()
+            .and_then(|dialog| self.tabs.iter().find(|tab| tab.id == dialog.tab_id))
+            .map_or(0, |tab| tab.forwards.len());
+        self.status = if active_count > 0 {
+            format!("已关闭转发面板，{active_count} 条转发仍在后台生效").into()
+        } else {
+            "已关闭转发面板".into()
+        };
         cx.notify();
     }
 
@@ -659,6 +674,7 @@ impl RuTermApp {
                                 Button::new("close-forward")
                                     .label("×")
                                     .ghost()
+                                    .tooltip(tr!(cx, "关闭转发面板"))
                                     .on_click(cx.listener(|this, _, _, cx| this.close_forward(cx))),
                             ),
                     )
@@ -908,6 +924,10 @@ impl RuTermApp {
                                     Button::new("forward-close")
                                         .label(tr!(cx, "关闭"))
                                         .ghost()
+                                        .tooltip(tr!(
+                                            cx,
+                                            "关闭转发面板（已开启的转发继续在后台生效）"
+                                        ))
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.close_forward(cx)),
                                         ),

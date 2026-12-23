@@ -80,6 +80,8 @@
  "免主密码（系统密钥环）": "No master password (system keyring)",
  "关闭": "Close",
  "关闭标签": "Close tab",
+ "关闭转发面板": "Close forwarding panel",
+ "关闭转发面板（已开启的转发继续在后台生效）": "Close forwarding panel (active forwards keep running in the background)",
  "内存": "Memory",
  "再次输入确认": "Re-enter to confirm",
  "凭据": "Credentials",
