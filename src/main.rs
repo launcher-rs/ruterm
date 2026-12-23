@@ -12,6 +12,7 @@ mod files;
 mod hosts;
 mod protocols;
 mod session;
+mod shortcuts;
 mod support;
 mod terminal;
 mod vault;
@@ -25,8 +26,8 @@ pub(crate) use terminal::{completion, history, local_shell, macros, snippet_pres
 
 use rgpui::prelude::*;
 use rgpui::{
-    App, Bounds, Icon, IconNamed, IntoElement, KeyBinding, NoAction, SharedString, TrayIconEvent,
-    Window, WindowBounds, WindowDecorations, WindowOptions, actions, icon_named, px, size,
+    App, Bounds, Icon, IconNamed, IntoElement, SharedString, TrayIconEvent, Window, WindowBounds,
+    WindowDecorations, WindowOptions, actions, icon_named, px, size,
 };
 
 use crate::app::RuTermApp;
@@ -186,71 +187,10 @@ fn main() {
         // 只能用鼠标点，键盘完全关不掉。
         rgpui::menu::init(cx);
         // 全局快捷键：与菜单项上的 action 同名，菜单里会自动显示这组按键。
-        cx.bind_keys([
-            KeyBinding::new("ctrl-b", ToggleSidebar, None),
-            // 文件面板：与「会话」菜单里的“远端文件面板”同一条路径。
-            KeyBinding::new("ctrl-shift-b", ToggleFilePanel, None),
-            // 本机文件页：远端面板是 ctrl-shift-b，本机加一个 L（local）。
-            KeyBinding::new("ctrl-shift-l", ToggleLocalPanel, None),
-            KeyBinding::new("ctrl-t", ToggleTheme, None),
-            KeyBinding::new("ctrl-shift-k", LockVault, None),
-            KeyBinding::new("ctrl-n", NewHost, None),
-            KeyBinding::new("ctrl-shift-t", NewLocalTerminal, None),
-            // 远程桌面（VNC）：R 取 remote，与本地终端的 T 相邻。
-            KeyBinding::new("ctrl-shift-r", NewRemoteDesktop, None),
-            // 标签多到溢出后光靠鼠标滚动不够快，配上循环切换。
-            KeyBinding::new("ctrl-tab", NextTab, None),
-            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
-            KeyBinding::new("ctrl-pagedown", NextTab, None),
-            KeyBinding::new("ctrl-pageup", PrevTab, None),
-            // 关标签：终端里的 Ctrl+W 要留给 shell（删词），所以在 Terminal 上下文用 NoAction
-            // 抢占、让它原样落到 PTY；焦点在边栏 / 标签栏 / 设置里时 Ctrl+W 才关标签。
-            // 想在手敲终端时关标签，用不跟 shell 冲突的 Ctrl+Shift+W。
-            KeyBinding::new("ctrl-w", CloseTab, None),
-            KeyBinding::new("ctrl-w", NoAction {}, Some("Terminal")),
-            KeyBinding::new("ctrl-shift-w", CloseTab, None),
-            // 就地改标签名时 Esc 取消（与查找条同一套路，不影响终端里的 Esc）。
-            KeyBinding::new("escape", CancelRename, Some("TabRename")),
-            KeyBinding::new("ctrl-,", OpenSettings, None),
-            // 设置弹窗 / 主机表单：Esc 关闭（输入框持有焦点时也生效）。
-            KeyBinding::new("escape", CloseSettings, Some("SettingsDialog")),
-            KeyBinding::new("escape", CloseHostForm, Some("HostForm")),
-            // 终端内查找：Esc 只在查找条里关闭（终端里的 Esc 仍原样送给 shell）。
-            KeyBinding::new("ctrl-f", FindInTerminal, None),
-            KeyBinding::new("escape", CloseFind, Some("FindBar")),
-            KeyBinding::new("escape", CancelBroadcast, Some("BroadcastDialog")),
-            // 命令占位符填写弹窗：Esc 只在弹窗内取消，不影响终端里的 Esc。
-            KeyBinding::new("escape", CancelPlaceholder, Some("PlaceholderDialog")),
-            // 文件传输：给当前活动会话开 SFTP 上传 / 下载弹窗。
-            // 端口转发：给当前活动会话配置本地监听 → 远端目标。
-            KeyBinding::new("ctrl-shift-f", OpenForward, None),
-            // 分屏：左右 / 上下；同方向再按一次收起，换方向原地换排布。
-            KeyBinding::new("ctrl-shift-d", SplitRight, None),
-            KeyBinding::new("ctrl-shift-e", SplitDown, None),
-            // 键宏管理器：与「会话」菜单里的「键宏…」同一条路径；Esc 只在该弹窗内关闭。
-            KeyBinding::new("ctrl-shift-m", MacroManager, None),
-            KeyBinding::new("escape", CloseMacroManager, Some("MacroManager")),
-            // 命令片段面板：与「视图」菜单里的「命令片段」同一条路径；Esc 只在
-            // 内联编辑表单里取消，不影响终端里的 Esc。
-            KeyBinding::new("ctrl-shift-s", ToggleSnippetPanel, None),
-            KeyBinding::new("escape", CloseSnippetEditor, Some("SnippetEditor")),
-            // 命令历史：Ctrl+Shift+H 开关右侧历史面板；弹窗内的 Esc 只关弹窗。
-            KeyBinding::new("ctrl-shift-h", ToggleHistoryPanel, None),
-            KeyBinding::new("escape", CloseCommandHistory, Some("CommandHistory")),
-            // Tab 在 rgpui 的 Root 上下文里被绑成焦点切换，而按键绑定分发早于 on_key_down，
-            // 终端元素因此永远收不到 \x09（shell 补全失效）。在 Terminal 上下文用 NoAction
-            // 抢占：它比 Root 更深，分发解析到它就停止，按键原样落到 on_key_down 转发给 PTY。
-            KeyBinding::new("tab", NoAction {}, Some("Terminal")),
-            KeyBinding::new("shift-tab", NoAction {}, Some("Terminal")),
-            // 终端复制粘贴：只在终端持有焦点时生效。Ctrl+C 走「有选区复制、无选区
-            // 中断」的经典终端语义；Ctrl+Shift+C 永远只复制，避免误发 ^C。
-            // Ctrl+V 被抢占后不会再作为 ^V 送给 shell，与 Windows Terminal 一致。
-            KeyBinding::new("ctrl-c", TerminalCopy, Some("Terminal")),
-            KeyBinding::new("ctrl-shift-c", TerminalCopyText, Some("Terminal")),
-            KeyBinding::new("ctrl-v", TerminalPaste, Some("Terminal")),
-            KeyBinding::new("ctrl-shift-v", TerminalPaste, Some("Terminal")),
-            KeyBinding::new("shift-insert", TerminalPaste, Some("Terminal")),
-        ]);
+        // 动作目录 / 默认键位 / 用户覆盖 / 终端上下文放行规则统一在 `shortcuts` 模块：
+        // 覆盖存在 shortcuts.json（锁库时也能在这里读到），开库后再以库内值为准。
+        let shortcuts = store.load_shortcuts();
+        shortcuts::apply(cx, &shortcuts);
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,

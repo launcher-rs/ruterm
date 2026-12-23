@@ -17,8 +17,10 @@
 use rgpui::Keystroke;
 use serde::{Deserialize, Serialize};
 
-/// 应用已绑定（见 `main.rs` 的 `bind_keys`）、shell 常用控制字符与系统级
-/// 组合键；键宏触发键不允许与之冲突，避免按下即抢走终端 / 系统的行为。
+/// 应用默认快捷键（与 `crate::shortcuts::ShortcutAction::ALL` 的默认键位对齐）、
+/// shell 常用控制字符与系统级组合键；键宏触发键不允许与之冲突，避免按下即抢走
+/// 终端 / 系统的行为。用户改绑后的新键位由键宏保存时对照当前快捷键再查一次
+/// （见 `app/macros_ui.rs`），静态表兜住默认键位与常见控制字符。
 const RESERVED_TRIGGERS: &[&str] = &[
     // 应用快捷键（与 main.rs 的 bind_keys 对齐，新增全局键位记得同步这里）。
     "ctrl-b",

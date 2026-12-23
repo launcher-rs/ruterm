@@ -20,6 +20,7 @@ mod prefs;
 mod remote_desktop;
 mod right_dock;
 mod settings;
+mod shortcuts_ui;
 mod sidebar;
 mod snippets_ui;
 mod status_bar;
@@ -254,6 +255,9 @@ pub(crate) struct RuTermApp {
     readout_seen: Option<StatusReadout>,
     /// 终端外观偏好（字号 / 行高 / 配色方案 / 自定义 16 色），同样双层持久化。
     terminal: TerminalPrefs,
+    /// 快捷键覆盖（动作 id → 键位列表）；默认键位在 `crate::shortcuts` 动作目录里。
+    /// 启动早期从 shortcuts.json 读，开库后以加密库 `settings.shortcuts` 为准。
+    shortcuts: crate::shortcuts::ShortcutPrefs,
     /// 自定义配色的 18 个十六进制输入框（前景 / 背景 / 普通 8 色 / 明亮 8 色）。
     custom_color_inputs: Vec<Entity<InputState>>,
     /// 会话行为偏好（自动重连 / 连接超时），同样双层持久化。
@@ -432,6 +436,7 @@ impl RuTermApp {
         let local_files = LocalFilesPrefs::from_json(&settings.local_files);
         let update_prefs = UpdatePrefs::from_json(&settings.update);
         let network_prefs = crate::sessions::NetworkPrefs::from_json(&settings.network);
+        let shortcuts = store.load_shortcuts();
         // 旧版 settings.json 可能残留明文代理密码：内存继续使用，但立刻把脱敏后的
         // JSON 写回磁盘（密码只在启用凭据库时以字段加密形式持久化）。
         if !network_prefs.password_map().is_empty() {
@@ -603,6 +608,7 @@ impl RuTermApp {
             status_bar,
             readout_seen: None,
             terminal,
+            shortcuts,
             custom_color_inputs,
             session_prefs,
             forward_prefs,
@@ -650,6 +656,17 @@ impl RuTermApp {
         cx.intercept_keystrokes(move |event, window, cx| {
             if let Some(entity) = this.upgrade() {
                 entity.update(cx, |this, cx| this.intercept_macro_key(event, window, cx));
+            }
+        })
+        .detach();
+        // 设置页「快捷键」正在录制时同样要在动作分发之前拦截：
+        // 否则想录 Ctrl+B / Ctrl+T 这类已被占用的组合会直接触发旧动作而不是被录下。
+        let this = cx.entity().downgrade();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if let Some(entity) = this.upgrade() {
+                entity.update(cx, |this, cx| {
+                    this.intercept_shortcut_capture(event, window, cx)
+                });
             }
         })
         .detach();
@@ -1037,6 +1054,20 @@ impl RuTermApp {
             if let Ok(Some(value)) = vault.setting("tray").await {
                 let enabled = value == "1" || value.eq_ignore_ascii_case("true");
                 let _ = this.update(cx, |this, cx| this.set_tray_enabled(enabled, cx));
+            }
+            // 快捷键覆盖以库内为准；缺省（从未在设置里改过）时保留启动时从
+            // shortcuts.json 读到的值，不改写用户手工维护的镜像。
+            if let Ok(Some(json)) = vault.setting("shortcuts").await {
+                let prefs = crate::shortcuts::ShortcutPrefs::from_json(&json);
+                let _ = this.update(cx, |this, cx| {
+                    if this.shortcuts != prefs {
+                        this.shortcuts = prefs;
+                        this.store.save_shortcuts_mirror(&this.shortcuts);
+                        crate::shortcuts::apply(cx, &this.shortcuts);
+                        this.refresh_shortcut_inputs(cx);
+                        cx.notify();
+                    }
+                });
             }
             // 侧边栏分组同样以库内为准。
             if let Ok(Some(json)) = vault.setting("sidebar").await {

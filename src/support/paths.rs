@@ -16,6 +16,9 @@ pub const UNLOCK_FILE: &str = "unlock.txt";
 pub const LOCALE_FILE: &str = "locale.txt";
 /// 明暗主题启动镜像：加密库锁定时也能在首帧应用上次的界面主题。
 pub const THEME_FILE: &str = "theme.txt";
+/// 快捷键覆盖的启动镜像（非敏感，可手工编辑）：绑定发生在加密库解锁之前，
+/// 所以必须有一份明文的早期可读副本；开库后以库内 `settings.shortcuts` 为准。
+pub const SHORTCUTS_FILE: &str = "shortcuts.json";
 
 /// 旧版存储文件名（一次性迁移的读取对象）。
 pub const LEGACY_VAULT_FILE: &str = "vault.db";

@@ -480,6 +480,7 @@ impl RuTermApp {
         let appearance = entity.clone();
         let status = entity.clone();
         let terminal = entity.clone();
+        let shortcuts = entity.clone();
         let theme_entity = entity.clone();
         let locale = crate::i18n::current_locale(cx);
         let appearance_menu =
@@ -487,6 +488,7 @@ impl RuTermApp {
                 let appearance = appearance.clone();
                 let status = status.clone();
                 let terminal = terminal.clone();
+                let shortcuts = shortcuts.clone();
                 let theme_entity = theme_entity.clone();
                 let menu = menu
                     .submenu(tr!(cx, "主题"), window, cx, move |menu, _window, cx| {
@@ -558,6 +560,13 @@ impl RuTermApp {
                             });
                         },
                     ))
+                    .item(
+                        PopupMenuItem::new(tr!(cx, "快捷键…")).on_click(move |_, window, cx| {
+                            shortcuts.update(cx, |this, cx| {
+                                this.open_settings_at(SETTINGS_TAB_SHORTCUTS, window, cx);
+                            });
+                        }),
+                    )
             };
 
         // 帮助菜单：检查更新（手动触发，启动时不联网）+ 关于。

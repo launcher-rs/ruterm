@@ -963,6 +963,44 @@ impl SessionStore {
         self.update_settings(|settings| settings.history = json);
     }
 
+    /// 快捷键覆盖的明文镜像路径（数据目录下的 shortcuts.json）。
+    fn shortcuts_mirror_path(&self) -> PathBuf {
+        self.settings_path
+            .with_file_name(crate::paths::SHORTCUTS_FILE)
+    }
+
+    /// 读取快捷键覆盖（启动早期、加密库解锁之前调用）。
+    /// 文件缺失按默认键位；损坏时记日志并回默认（手编改坏了不至于打不开应用）。
+    pub fn load_shortcuts(&self) -> crate::shortcuts::ShortcutPrefs {
+        let path = self.shortcuts_mirror_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<crate::shortcuts::ShortcutPrefs>(&text) {
+                Ok(prefs) => prefs.sanitized(),
+                Err(error) => {
+                    log::warn!(
+                        "shortcuts.json 解析失败（{}）：{error}；按默认键位启动",
+                        path.display()
+                    );
+                    Default::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => {
+                log::warn!("读取 {} 失败：{error}；按默认键位启动", path.display());
+                Default::default()
+            }
+        }
+    }
+
+    /// 写入快捷键覆盖镜像；失败仅记日志（库内那份 / 下次启动再试）。
+    pub fn save_shortcuts_mirror(&self, prefs: &crate::shortcuts::ShortcutPrefs) {
+        let path = self.shortcuts_mirror_path();
+        let text = prefs.to_json();
+        if let Err(error) = write_atomic(&path, text.as_bytes()) {
+            log::warn!("写入 {} 失败: {error}", path.display());
+        }
+    }
+
     /// 读取界面语言启动镜像；缺失或值不认识时按中文（界面原文语言）。
     pub fn load_language(&self) -> String {
         let text = std::fs::read_to_string(&self.locale_path).unwrap_or_default();
@@ -1163,6 +1201,34 @@ mod tests {
         assert_eq!(store.load_theme_name(), "Tokyo Night");
         store.save_language("en");
         assert_eq!(store.load_language(), "en");
+    }
+
+    #[test]
+    fn shortcuts_mirror_roundtrip_and_bad_file_falls_back() {
+        let store = store("shortcuts-mirror");
+        assert_eq!(
+            store.load_shortcuts(),
+            crate::shortcuts::ShortcutPrefs::default()
+        );
+        let mut prefs = crate::shortcuts::ShortcutPrefs::default();
+        prefs.set_keys(
+            crate::shortcuts::ShortcutAction::ToggleSidebar,
+            vec!["ctrl-alt-b".into()],
+        );
+        store.save_shortcuts_mirror(&prefs);
+        assert_eq!(store.load_shortcuts(), prefs);
+        // 手编改坏的镜像按默认键位启动，不打不开应用。
+        std::fs::write(
+            store
+                .settings_path
+                .with_file_name(crate::paths::SHORTCUTS_FILE),
+            "{ not json",
+        )
+        .unwrap();
+        assert_eq!(
+            store.load_shortcuts(),
+            crate::shortcuts::ShortcutPrefs::default()
+        );
     }
 
     #[test]

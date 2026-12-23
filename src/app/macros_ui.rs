@@ -408,6 +408,14 @@ impl RuTermApp {
             self.set_macro_edit_error("该触发键已被其它键宏占用".into(), cx);
             return;
         }
+        // 运行时可改的应用快捷键也要避让：静态保留表只覆盖默认键位，
+        // 用户改绑后的新键位同样不能被键宏抢走（拦截器早于动作分发）。
+        if let Some(trigger) = trigger.as_ref()
+            && self.shortcuts.owner_of(trigger).is_some()
+        {
+            self.set_macro_edit_error("该组合已被应用快捷键占用".into(), cx);
+            return;
+        }
         // 名字留空就存空串：显示时再回落「未命名宏」，不把界面语言写进数据。
         let name = edit.name.read(cx).value().trim().to_string();
         let mut steps = Vec::new();

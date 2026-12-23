@@ -1,6 +1,7 @@
 //! //! 设置弹窗：分页导航与各分页（外观 / 状态栏 / 终端 / 会话）渲染，会话偏好持久化。
 
 use rgpui::components::Select;
+use rgpui::components::hotkey_list_input::HotkeyListInputState;
 use rgpui::input_ui::{Input, InputContentType, InputEvent, InputState};
 use rgpui::prelude::*;
 use rgpui::{
@@ -37,6 +38,10 @@ pub(super) struct SettingsState {
     pub(super) proxy_kind: ProxyKind,
     /// 待确认删除的代理档案 id：行内二次确认，避免一点就静默改掉主机路由。
     pub(super) proxy_confirm_delete: Option<i64>,
+    /// 「快捷键」分页的录入控件，与 `crate::shortcuts::ShortcutAction::ALL` 按下标一一对应。
+    pub(super) shortcut_inputs: Vec<Entity<HotkeyListInputState>>,
+    /// 快捷键录入 / 冲突提示（已翻译文本）。
+    pub(super) shortcut_error: Option<SharedString>,
     /// 内容区滚动句柄：切到代理整页编辑 / 返回列表时回到顶部，不保留旧滚动位置。
     pub(super) scroll: ScrollHandle,
 }
@@ -71,6 +76,8 @@ pub(super) const SETTINGS_TAB_SESSION: usize = 4;
 pub(super) const SETTINGS_TAB_UPDATE: usize = 5;
 /// 设置弹窗分页：网络（出站代理）。
 pub(super) const SETTINGS_TAB_NETWORK: usize = 6;
+/// 设置弹窗分页：快捷键。
+pub(super) const SETTINGS_TAB_SHORTCUTS: usize = 7;
 
 /// 设置弹窗固定宽高：切分页不重排，弹窗不随内容忽大忽小。
 pub(super) const SETTINGS_DIALOG_W: f32 = 640.0;
@@ -133,6 +140,8 @@ impl RuTermApp {
             .as_ref()
             .unwrap_or(&password)
             .update(cx, |state, cx| state.focus(window, cx));
+        // 快捷键录入控件与动作目录一一对应；每次打开弹窗按当前生效键位重建。
+        let shortcut_inputs = Self::make_shortcut_inputs(&self.shortcuts, cx);
         self.settings = Some(SettingsState {
             tab,
             current,
@@ -144,6 +153,8 @@ impl RuTermApp {
             proxy_editing: None,
             proxy_kind: ProxyKind::Socks5,
             proxy_confirm_delete: None,
+            shortcut_inputs,
+            shortcut_error: None,
             scroll: ScrollHandle::new(),
         });
         cx.notify();
@@ -255,6 +266,7 @@ impl RuTermApp {
             SETTINGS_TAB_SESSION => self.render_session_tab(&pal, cx),
             SETTINGS_TAB_UPDATE => self.render_update_prefs_tab(&pal, cx),
             SETTINGS_TAB_NETWORK => self.render_network_prefs_tab(&pal, cx),
+            SETTINGS_TAB_SHORTCUTS => self.render_shortcuts_tab(&pal, cx),
             _ => self.render_vault_tab(&pal, state, passphrase_mode, unlocked, cx),
         };
         let entity = cx.entity();
@@ -378,6 +390,12 @@ impl RuTermApp {
                                         "settings-tab-network",
                                         tr!(cx, "网络"),
                                         SETTINGS_TAB_NETWORK,
+                                        entity.clone(),
+                                    ))
+                                    .child(tab_item(
+                                        "settings-tab-shortcuts",
+                                        tr!(cx, "快捷键"),
+                                        SETTINGS_TAB_SHORTCUTS,
                                         entity,
                                     )),
                             )
