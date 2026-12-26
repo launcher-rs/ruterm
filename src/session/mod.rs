@@ -266,6 +266,14 @@ pub enum CwdHint {
     Report(String),
 }
 
+/// 已确认的终端工作目录。
+#[derive(Debug, Clone)]
+pub struct CwdEvent {
+    pub path: String,
+    /// true＝shell 自报的 OSC 7（精确）；false＝从键入命令行猜出的 cd。
+    pub exact: bool,
+}
+
 /// 一次 SSH 会话：公共会话句柄 + SSH 特有的带外能力。
 ///
 /// `handle` 的四个字段与 Telnet 等终端协议完全一致，UI 侧据此统一处理
@@ -275,8 +283,8 @@ pub struct SshSession {
     pub handle: crate::protocols::SessionHandle,
     /// 远程主机基本信息流（连接期间每 [`PROBE_INTERVAL`] 刷新一次；探测失败时无数据）。
     pub remote_info: mpsc::UnboundedReceiver<RemoteInfo>,
-    /// 终端工作目录确认流：仅在 SFTP 校验"确为目录"后回传（跟随时面板据此跳转）。
-    pub cwd_events: mpsc::UnboundedReceiver<String>,
+    /// 终端工作目录确认流：OSC 7 上报直接回传，cd 猜测经 SFTP 确认后回传。
+    pub cwd_events: mpsc::UnboundedReceiver<CwdEvent>,
     /// 会话指令通道（SFTP / 端口转发；本地终端没有会话，不持有）。
     pub commands: mpsc::UnboundedSender<SessionCommand>,
 }
@@ -322,7 +330,7 @@ pub fn start<C: AppContext>(
     let (ui_tx, ui_rx) = mpsc::unbounded_channel::<PtyBoundMessage>();
     let uplink = rgpui::tokio::Tokio::spawn(cx, pump_external(rx, ui_tx));
     let (info_tx, info_rx) = mpsc::unbounded_channel::<RemoteInfo>();
-    let (cwd_tx, cwd_rx) = mpsc::unbounded_channel::<String>();
+    let (cwd_tx, cwd_rx) = mpsc::unbounded_channel::<CwdEvent>();
     let (ready_tx, ready_rx) = oneshot::channel::<()>();
     let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
     let (command_tx, command_rx) = mpsc::unbounded_channel::<SessionCommand>();
@@ -385,7 +393,7 @@ async fn run(
     feed: session_log::LoggingFeed,
     ui_rx: mpsc::UnboundedReceiver<PtyBoundMessage>,
     info_tx: mpsc::UnboundedSender<RemoteInfo>,
-    cwd_tx: mpsc::UnboundedSender<String>,
+    cwd_tx: mpsc::UnboundedSender<CwdEvent>,
     started: Arc<AtomicBool>,
     vault: Option<Arc<crate::vault::Vault>>,
     mut disconnect: oneshot::Receiver<()>,
@@ -1594,9 +1602,11 @@ async fn install_cwd_report(
     // 提示符（含 MOTD）落地后再写这行：太早发会接在用户已经敲了半行的命令后面。
     // 固定延时只对"连上就干等"的用户成立；用户已经开始敲键时推迟到输入静默
     // 一段时间再写，否则注入行会拼进半行命令、或写进已经进入的 vim / 嵌套
-    // 会话里。宁可一直等（面板的 cd 按键解析兜底不受影响），也不污染输入。
+    // 会话里。持续输入超过上限就放弃（面板的 cd 按键解析兜底不受影响），
+    // 既不污染输入，也不让注入任务一直悬着。
     tokio::spawn(async move {
         tokio::time::sleep(SHELL_INTEGRATION_DELAY).await;
+        let deadline = tokio::time::Instant::now() + SHELL_INTEGRATION_MAX_WAIT;
         loop {
             let quiet = last_input
                 .lock()
@@ -1605,6 +1615,10 @@ async fn install_cwd_report(
                 .unwrap_or(true);
             if quiet {
                 break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                log::debug!("[shell_integration] 用户持续输入，放弃注入 OSC 7 钩子");
+                return;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -1666,6 +1680,8 @@ fn reports_cwd(shell: &str) -> bool {
 const SHELL_INTEGRATION_DELAY: Duration = Duration::from_millis(1200);
 /// 用户输入要静默多久才允许注入 OSC 7 钩子。
 const SHELL_INTEGRATION_QUIET: Duration = Duration::from_secs(5);
+/// 持续输入时等待注入的最长时间，超时就退回按键解析兜底。
+const SHELL_INTEGRATION_MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// 同一份代码兼顾 bash（追加 `PROMPT_COMMAND`）与 zsh（`precmd` 钩子），两者都在
 /// 每次显示提示符前上报 `$PWD`；末尾那次调用立即报一次，连接上就能看到当前目录。
@@ -1801,27 +1817,41 @@ async fn forward_uplink(
     }
 }
 
-/// 校验任务：按序处理 cd / OSC 7 线索，解析出绝对路径后用 SFTP 确认是目录，
-/// 成功才回传 UI。顺序处理避免快速连 cd 时校验乱序导致面板跳错。
+/// 校验任务：按序处理 cd / OSC 7 线索，解析出绝对路径后回传 UI。
+///
+/// OSC 7 是远端 shell 自己报出的 `$PWD`，直接可信、立即生效；只有从键入流
+/// 猜出来的 `cd` 才经 SFTP 确认「确为目录」。cd 猜测还会短暂等一下 OSC 7，
+/// 避免先按猜测跳一次、再被上报拉回来的抖动。
 async fn follow_cwd(
     mut hints: mpsc::UnboundedReceiver<CwdHint>,
     commands: mpsc::UnboundedSender<SessionCommand>,
-    confirmed: mpsc::UnboundedSender<String>,
+    confirmed: mpsc::UnboundedSender<CwdEvent>,
 ) {
     let mut cwd: Option<String> = None;
     let mut old: Option<String> = None;
     let mut home: Option<String> = None;
+    // 待校验的 cd 猜测；收到 OSC 7 上报时立即作废，以上报为准。
+    let mut pending_cd: Option<String> = None;
+    let mut cd_timer = Box::pin(tokio::time::sleep(Duration::ZERO));
 
-    while let Some(hint) = hints.recv().await {
-        log::debug!("[follow_cwd] 收到线索: {:?}", hint);
-        let (candidate, is_cd) = match hint {
-            CwdHint::Report(path) => {
-                if !path.starts_with('/') {
-                    continue;
+    loop {
+        tokio::select! {
+            hint = hints.recv() => {
+                let Some(hint) = hint else { return };
+                match hint {
+                    CwdHint::Report(path) => {
+                        pending_cd = None;
+                        apply_cwd_report(&path, &mut cwd, &mut old, &confirmed);
+                    }
+                    CwdHint::Cd(arg) => {
+                        log::debug!("[follow_cwd] 收到 cd 线索: {:?}", arg);
+                        pending_cd = Some(arg);
+                        cd_timer = Box::pin(tokio::time::sleep(CD_GUESS_SETTLE));
+                    }
                 }
-                (Some(path), false)
             }
-            CwdHint::Cd(arg) => {
+            _ = &mut cd_timer, if pending_cd.is_some() => {
+                let Some(arg) = pending_cd.take() else { continue };
                 let arg = arg.trim().to_string();
                 let resolved = if arg.is_empty() || arg == "~" {
                     fetch_home(&commands, &mut home).await
@@ -1832,7 +1862,7 @@ async fn follow_cwd(
                         .await
                         .map(|h| lex_join(&h, rest))
                 } else if arg.starts_with('/') {
-                    Some(arg)
+                    Some(arg.clone())
                 } else {
                     // 相对路径：以当前 cwd 为基准；首次 cd 时 shell 默认在主目录，
                     // 同步取一次 home 作为起点，避免首条相对 cd 被丢弃。
@@ -1843,56 +1873,85 @@ async fn follow_cwd(
                     };
                     base.map(|b| lex_join(&b, &arg))
                 };
-                (resolved, true)
-            }
-        };
-        let Some(path) = candidate else {
-            log::debug!("[follow_cwd] 线索无法解析，跳过");
-            continue;
-        };
-        log::debug!("[follow_cwd] 校验路径: {}", path);
-        let (reply, rx) = oneshot::channel();
-        if commands
-            .send(SessionCommand::FsStat {
-                path: path.clone(),
-                reply,
-            })
-            .is_err()
-        {
-            return;
-        }
-        match rx.await {
-            Ok(Ok(true)) => {
-                log::debug!("[follow_cwd] 校验通过，发送路径: {}", path);
-                if is_cd {
+                let Some(path) = resolved else {
+                    log::debug!("[follow_cwd] cd 线索无法解析，跳过: {:?}", arg);
+                    continue;
+                };
+                log::debug!("[follow_cwd] 校验 cd 猜测: {}", path);
+                let (reply, rx) = oneshot::channel();
+                if commands
+                    .send(SessionCommand::FsStat {
+                        path: path.clone(),
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let ok = matches!(rx.await, Ok(Ok(true)));
+                // 校验期间排队的线索：OSC 7 报告优先，直接作废本次猜测；
+                // 新的 cd 线索接续排队等下一轮定时器。
+                let mut overridden = false;
+                while let Ok(next) = hints.try_recv() {
+                    match next {
+                        CwdHint::Report(report) => {
+                            apply_cwd_report(&report, &mut cwd, &mut old, &confirmed);
+                            overridden = true;
+                        }
+                        CwdHint::Cd(next_arg) => {
+                            pending_cd = Some(next_arg);
+                            cd_timer = Box::pin(tokio::time::sleep(CD_GUESS_SETTLE));
+                        }
+                    }
+                }
+                if overridden {
+                    continue;
+                }
+                if !ok {
+                    log::debug!(
+                        "[follow_cwd] cd 校验未通过（非目录或 SFTP 失败）: {}",
+                        path
+                    );
+                    // cd 失败时当前目录没变，cwd 保持不动，不能回滚到 old。
+                    continue;
+                }
+                log::debug!("[follow_cwd] cd 校验通过: {}", path);
+                if cwd.as_deref() != Some(path.as_str()) {
                     old = cwd.clone();
-                    cwd = Some(path.clone());
-                } else {
-                    cwd = Some(path.clone());
                 }
-                let _ = confirmed.send(path);
-            }
-            Ok(Ok(false)) => {
-                log::debug!("[follow_cwd] 校验失败（非目录）: {}", path);
-                if is_cd {
-                    cwd = old.clone();
-                }
-            }
-            Ok(Err(e)) => {
-                log::debug!("[follow_cwd] 校验出错: {}，路径: {}", e, path);
-                if is_cd {
-                    cwd = old.clone();
-                }
-            }
-            Err(_) => {
-                log::debug!("[follow_cwd] 校验通道关闭");
-                if is_cd {
-                    cwd = old.clone();
-                }
+                cwd = Some(path.clone());
+                let _ = confirmed.send(CwdEvent {
+                    path,
+                    exact: false,
+                });
             }
         }
     }
 }
+
+/// 应用 shell 自报的 OSC 7 目录并维护 `cd -` 的上一目录。
+fn apply_cwd_report(
+    path: &str,
+    cwd: &mut Option<String>,
+    old: &mut Option<String>,
+    confirmed: &mpsc::UnboundedSender<CwdEvent>,
+) {
+    if !path.starts_with('/') {
+        return;
+    }
+    log::debug!("[follow_cwd] OSC 7 上报，直接采用: {}", path);
+    if cwd.as_deref() != Some(path) {
+        *old = cwd.clone();
+    }
+    *cwd = Some(path.to_string());
+    let _ = confirmed.send(CwdEvent {
+        path: path.to_string(),
+        exact: true,
+    });
+}
+
+/// cd 猜测让位给 OSC 7 上报的等待窗口：shell 执行完 cd 通常几十毫秒内就会回报。
+const CD_GUESS_SETTLE: Duration = Duration::from_millis(150);
 
 async fn fetch_home(
     commands: &mpsc::UnboundedSender<SessionCommand>,
@@ -2043,7 +2102,10 @@ async fn authenticate_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{ForwardKind, ForwardRule, parse_x11_display, path_from_osc7};
+    use super::{
+        CwdEvent, ForwardKind, ForwardRule, apply_cwd_report, mpsc, parse_x11_display,
+        path_from_osc7,
+    };
     use anyhow::Result;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -2160,6 +2222,26 @@ mod tests {
     }
 
     use super::{reports_cwd, shell_path_from_output};
+
+    #[test]
+    fn osc7_report_marks_exact_and_preserves_old_for_cd_minus() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<CwdEvent>();
+        let mut cwd = None;
+        let mut old = None;
+        apply_cwd_report("/root", &mut cwd, &mut old, &tx);
+        apply_cwd_report("/tmp", &mut cwd, &mut old, &tx);
+        assert_eq!(cwd.as_deref(), Some("/tmp"));
+        assert_eq!(old.as_deref(), Some("/root"));
+        // 重复上报同一目录不应覆盖「上一目录」，否则 cd - 会跳错。
+        apply_cwd_report("/tmp", &mut cwd, &mut old, &tx);
+        assert_eq!(old.as_deref(), Some("/root"));
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.path, "/root");
+        assert!(first.exact);
+        let _ = rx.try_recv().unwrap();
+        let _ = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn cwd_report_only_targets_bash_and_zsh() {

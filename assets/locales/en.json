@@ -1275,5 +1275,14 @@
  "与键宏「{name}」冲突": "Conflicts with the macro \"{name}\"",
  "该组合已被终端或系统占用": "That combination is reserved by the terminal or the system",
  "该组合已被应用快捷键占用": "That combination is already used by an application shortcut",
- "快捷键…": "Shortcuts…"
+ "快捷键…": "Shortcuts…",
+ "shell 精确上报": "Accurate shell report (OSC 7)",
+ "启用精确上报": "Enable accurate reporting",
+ "已启用精确目录上报，新建 SSH 会话生效": "Accurate directory reporting enabled; takes effect on new SSH sessions",
+ "目录靠命令行猜测，Tab 补全 / 脚本 cd 可能漏跟": "Directory is guessed from typed commands; Tab completion or scripted cd may be missed",
+ "向 bash / zsh 注入提示符钩子，用 OSC 7 上报 $PWD；只影响之后新建的会话，可在「设置 → 终端」关闭": "Inject a prompt hook into bash / zsh to report $PWD via OSC 7; affects only new sessions and can be turned off in Settings → Terminal",
+ "定位到终端当前目录（{source}）：{path}": "Reveal the terminal current directory ({source}): {path}",
+ "跟随终端目录（关闭）": "Follow terminal directory (off)",
+ "跟随终端：开（{source}）· {path}": "Following the terminal: on ({source}) · {path}",
+ "命令行猜测，Tab 补全 / 脚本 cd 可能漏跟": "Guessed from typed commands; Tab completion or scripted cd may be missed"
 }

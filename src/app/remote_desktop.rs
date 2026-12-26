@@ -447,6 +447,7 @@ impl RuTermApp {
             forwards: Vec::new(),
             files: FileBrowser::default(),
             terminal_cwd: None,
+            terminal_cwd_exact: false,
             zmodem: None,
             zmodem_progress: None,
             zmodem_cancel: None,

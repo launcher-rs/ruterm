@@ -669,6 +669,7 @@ impl RuTermApp {
             forwards: Vec::new(),
             files: FileBrowser::default(),
             terminal_cwd: None,
+            terminal_cwd_exact: false,
             zmodem: None,
             zmodem_progress: None,
             zmodem_cancel: None,
@@ -803,12 +804,17 @@ impl RuTermApp {
             }
         })
         .detach();
-        // 终端工作目录确认流：仅在 SFTP 校验"确为目录"后到达。
-        // 始终更新 tab.terminal_cwd；若面板跟随开启且当前标签就是本会话，则立即跳转。
+        // 终端工作目录确认流：OSC 7 上报直接到达，cd 猜测经 SFTP 校验后到达。
+        // 始终更新 tab.terminal_cwd；面板正在显示且跟随开启时立即跳转，
+        // 否则等面板重新显示 / 标签重新激活时补同步。
         let cwd_view = terminal_view.clone();
         cx.spawn(async move |this, cx| {
-            while let Some(path) = cwd_events.recv().await {
-                log::debug!("[cwd_events] 收到确认路径: {}", path);
+            while let Some(event) = cwd_events.recv().await {
+                log::debug!(
+                    "[cwd_events] 收到确认路径: {}（exact={}）",
+                    event.path,
+                    event.exact
+                );
                 let _ = this.update(cx, |this, cx| {
                     let Some(pos) = this.tabs.iter().position(|tab| {
                         tab.id == id && tab.terminal_view.as_ref() == Some(&cwd_view)
@@ -818,8 +824,11 @@ impl RuTermApp {
                     };
                     let sidebar_visible = this.sidebar_visible(cx);
                     let tab = &mut this.tabs[pos];
-                    let changed = tab.terminal_cwd.as_deref() != Some(path.as_str());
-                    tab.terminal_cwd = Some(path.clone());
+                    let changed = tab.terminal_cwd.as_deref() != Some(event.path.as_str())
+                        || tab.terminal_cwd_exact != event.exact;
+                    tab.terminal_cwd = Some(event.path.clone());
+                    tab.terminal_cwd_exact = event.exact;
+                    let path = event.path;
                     let should_follow = tab.files.follow
                         && sidebar_visible
                         && this.sidebar_page == SidebarPage::Files
@@ -1258,6 +1267,7 @@ impl RuTermApp {
             forwards: Vec::new(),
             files: FileBrowser::default(),
             terminal_cwd: None,
+            terminal_cwd_exact: false,
             zmodem: None,
             zmodem_progress: None,
             zmodem_cancel: None,

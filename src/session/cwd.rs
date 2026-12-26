@@ -74,8 +74,8 @@ impl CwdKeystrokes {
 /// 从一行命令里提取 cd / pushd 的目标路径（空串＝回主目录）。
 ///
 /// 仅处理最简情形：行首命令是 `cd` 或 `pushd`，参数在第一个分号/管道/逻辑与/注释前，
-/// 成对引号会被剥掉；其余情形（含变量替换、通配、~user、pushd 无参等）一律返回 None，
-/// 由校验任务保守地跳过，避免面板跳到错误目录。
+/// 成对引号会被剥掉；其余情形（含变量替换、通配、~user、pushd 无参、一行多条 cd 等）
+/// 一律返回 None，由校验任务保守地跳过，避免面板跳到错误目录。
 fn cd_arg_from_line(line: &str) -> Option<String> {
     let line = line.trim();
     if line.is_empty() {
@@ -90,6 +90,18 @@ fn cd_arg_from_line(line: &str) -> Option<String> {
     }
     // pushd 无参 = 交换栈顶，无法跟踪；cd 无参 = 回主目录。
     if cmd == "pushd" && rest.is_empty() {
+        return None;
+    }
+    // 一行里串了多个 cd/pushd（如 `cd /tmp && cd /var`）时，只取第一段必错，
+    // 交给 OSC 7 上报给最终目录，宁可漏报也不跳错。
+    if rest.split([';', '|', '&']).skip(1).any(|seg| {
+        let seg = seg.trim();
+        seg == "cd"
+            || seg == "pushd"
+            || seg
+                .split_once(char::is_whitespace)
+                .is_some_and(|(word, _)| matches!(word, "cd" | "pushd"))
+    }) {
         return None;
     }
     let first = rest.split([';', '|', '&', '#']).next()?.trim();
@@ -240,6 +252,9 @@ mod tests {
         assert_eq!(cd_arg_from_line("cd ~root"), None);
         assert_eq!(cd_arg_from_line("pushd"), None);
         assert_eq!(cd_arg_from_line(""), None);
+        // 一行串多条 cd：第一段不是最终目录，交给 OSC 7 上报。
+        assert_eq!(cd_arg_from_line("cd /tmp && cd /var"), None);
+        assert_eq!(cd_arg_from_line("cd /tmp; pushd /var"), None);
     }
 
     #[test]

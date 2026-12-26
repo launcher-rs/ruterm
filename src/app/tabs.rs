@@ -107,6 +107,8 @@ pub(super) struct SessionTab {
     /// 终端当前工作目录：由 SSH 桥接层经 cd 跟踪 / OSC 7 上报确认后回传，
     /// 文件面板"跟随终端"开关据此跳转；本地终端无此概念，为 None。
     pub(super) terminal_cwd: Option<String>,
+    /// 该目录是否来自 shell 的 OSC 7 精确上报（false＝命令行 cd 猜测）。
+    pub(super) terminal_cwd_exact: bool,
     /// 拖文件到终端（lrzsz）的当前操作文案；None 表示空闲。
     pub(super) zmodem: Option<SharedString>,
     /// lrzsz 上传进度 (已传, 总量)。
@@ -833,6 +835,8 @@ impl RuTermApp {
         if needs_files {
             self.load_files(id, None, cx);
         }
+        // 面板收起或停留在别的标签时终端换过目录，切回来后按跟随开关补同步。
+        self.sync_following_files(id, cx);
         // 转发表单绑定单个会话：切到别的标签时重开该会话的面板，避免表单指向旧连接。
         if self.sidebar_visible(cx)
             && self.sidebar_page == SidebarPage::Forward

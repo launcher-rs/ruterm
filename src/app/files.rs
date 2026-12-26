@@ -495,6 +495,8 @@ pub(super) struct FileBrowser {
     pub(super) progress: Option<(u64, u64)>,
     /// 是否跟随终端当前目录：开启后，远端 shell cd 时面板自动跳转。
     pub(super) follow: bool,
+    /// 目录列表请求序号：只接受最新一次请求的回包，防止连续 cd 时旧列表覆盖新目录。
+    pub(super) load_seq: u64,
     /// 排序依据与方向；目录始终在前。
     pub(super) sort: FileSortKey,
     pub(super) sort_desc: bool,
@@ -519,6 +521,7 @@ impl Default for FileBrowser {
             busy: None,
             progress: None,
             follow: false,
+            load_seq: 0,
             sort: FileSortKey::Name,
             sort_desc: false,
             cols: [
@@ -652,27 +655,51 @@ pub(super) fn downloads_dir() -> PathBuf {
 }
 
 impl RuTermApp {
-    /// 文件分区首次展示时列出登录主目录（跟随终端开启时优先用终端目录）。
+    /// 文件分区展示时补目录：首次列出登录主目录（跟随开启时用终端目录），
+    /// 之后若面板收起或停留在本机页期间终端换过目录，跟随开启则补同步。
     pub(super) fn ensure_files_shown(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.active_tab else {
             return;
         };
-        let (need_load, initial) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id == id)
-            .map(|tab| {
-                let need = tab.files.path.is_none();
-                let initial = if tab.files.follow {
+        let target = self.tabs.iter().find(|tab| tab.id == id).and_then(|tab| {
+            if tab.files.path.is_none() {
+                Some(if tab.files.follow {
                     tab.terminal_cwd.clone()
                 } else {
                     None
-                };
-                (need, initial)
-            })
-            .unwrap_or((false, None));
-        if need_load {
-            self.load_files(id, initial, cx);
+                })
+            } else {
+                self.following_mismatch(tab)
+            }
+        });
+        if let Some(path) = target {
+            self.load_files(id, path, cx);
+        }
+    }
+
+    /// 跟随开启且终端目录与面板目录不同，返回待同步的目标目录。
+    fn following_mismatch(&self, tab: &SessionTab) -> Option<Option<String>> {
+        if !tab.files.follow || tab.ended || tab.commands.is_none() || tab.files.loading {
+            return None;
+        }
+        let cwd = tab.terminal_cwd.as_deref()?;
+        (tab.files.path.as_deref() != Some(cwd)).then(|| Some(cwd.to_string()))
+    }
+
+    /// 切标签时补同步：面板收起或停留在别的标签期间终端换过目录，
+    /// 回到跟随开启的标签就对齐，不用再手点一次「定位」。
+    pub(super) fn sync_following_files(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        if !self.sidebar_visible(cx) || self.sidebar_page != SidebarPage::Files {
+            return;
+        }
+        let target = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| self.following_mismatch(tab))
+            .flatten();
+        if let Some(path) = target {
+            self.load_files(tab_id, Some(path), cx);
         }
     }
 
@@ -696,6 +723,8 @@ impl RuTermApp {
             cx.notify();
             return;
         };
+        tab.files.load_seq = tab.files.load_seq.wrapping_add(1);
+        let seq = tab.files.load_seq;
         tab.files.loading = true;
         tab.files.error = None;
         cx.notify();
@@ -705,7 +734,9 @@ impl RuTermApp {
             .send(crate::session::SessionCommand::FsList { path, reply })
             .is_err()
         {
-            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                && tab.files.load_seq == seq
+            {
                 tab.files.loading = false;
                 tab.files.error = Some("会话已断开，无法读取远端目录".into());
             }
@@ -721,6 +752,10 @@ impl RuTermApp {
                 let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
                     return;
                 };
+                // 连续 cd / 定位时旧回包可能晚到，只认最新序号，防止面板跳回旧目录。
+                if tab.files.load_seq != seq {
+                    return;
+                }
                 tab.files.loading = false;
                 match outcome {
                     Ok(listing) => {
@@ -3087,6 +3122,38 @@ impl RuTermApp {
         if let Some(error) = error {
             footer = footer.child(div().text_xs().text_color(pal.danger).child(error));
         }
+        // 跟随开着但没启用 shell 目录上报：说清为什么可能漏跟，并给一键开启入口。
+        if follow_on && !self.terminal.shell_integration {
+            footer = footer.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div().text_xs().text_color(pal.text).child(tr!(
+                            cx,
+                            "目录靠命令行猜测，Tab 补全 / 脚本 cd 可能漏跟"
+                        )),
+                    )
+                    .child(
+                        Button::new("files-enable-cwd-report")
+                            .label(tr!(cx, "启用精确上报"))
+                            .compact()
+                            .ghost()
+                            .tab_index(-1)
+                            .tooltip(tr!(
+                                cx,
+                                "向 bash / zsh 注入提示符钩子，用 OSC 7 上报 $PWD；只影响之后新建的会话，可在「设置 → 终端」关闭"
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_shell_integration(true, cx);
+                                this.status = tr!(cx, "已启用精确目录上报，新建 SSH 会话生效");
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         // 底部状态栏：左侧摘要信息，右侧「定位」+「跟随」两个按钮（同一行）
         footer = footer.child(
             h_flex()
@@ -3095,18 +3162,34 @@ impl RuTermApp {
                 .justify_between()
                 .child(div().text_xs().text_color(pal.muted).child(summary))
                 .child({
-                    // 定位目标：终端上报的目录（cd 猜测 / OSC 7）；没有上报时不猜，
-                    // 明确回落到登录主目录，并在提示里说清当前识别到了哪个目录。
+                    // 定位目标：终端上报的目录（OSC 7 精确上报 / cd 猜测）；没有上报时不猜，
+                    // 明确回落到登录主目录，并在提示里说清当前识别到了哪个目录、来源是什么。
                     let detected = tab.and_then(|tab| tab.terminal_cwd.clone());
+                    let exact = tab.is_some_and(|tab| tab.terminal_cwd_exact);
                     let target_path = detected.clone();
+                    let source_hint = if exact {
+                        tr!(cx, "shell 精确上报")
+                    } else {
+                        tr!(cx, "命令行猜测，Tab 补全 / 脚本 cd 可能漏跟")
+                    };
                     let locate_tooltip = match detected.as_deref() {
-                        Some(path) => tr!(cx, "定位到终端当前目录：{path}", path = path),
+                        Some(path) => tr!(
+                            cx,
+                            "定位到终端当前目录（{source}）：{path}",
+                            source = source_hint.clone(),
+                            path = path
+                        ),
                         None => tr!(cx, "终端还没上报当前目录，点击跳到登录主目录"),
                     };
                     let follow_tooltip = match (follow_on, detected.as_deref()) {
-                        (true, Some(path)) => tr!(cx, "跟随终端：开，当前 {path}", path = path),
+                        (true, Some(path)) => tr!(
+                            cx,
+                            "跟随终端：开（{source}）· {path}",
+                            source = source_hint.clone(),
+                            path = path
+                        ),
                         (true, None) => tr!(cx, "跟随终端：开（等待终端上报目录）"),
-                        (false, _) => tr!(cx, "跟随终端目录"),
+                        (false, _) => tr!(cx, "跟随终端目录（关闭）"),
                     };
                     // 跟随开＝钉住的图钉；关＝同一图钉加斜杠（lucide 没有官方 off 版，按家族风格补的）。
                     let follow_icon = if follow_on {
