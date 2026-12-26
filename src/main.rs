@@ -114,7 +114,10 @@ actions!(
         // Ctrl+Shift+C 只复制（不误发中断），Ctrl+V 粘贴。
         TerminalCopy,
         TerminalCopyText,
-        TerminalPaste
+        TerminalPaste,
+        // 原生菜单项：关于与退出（标题栏菜单里的同名入口走 on_click）。
+        ShowAbout,
+        QuitRuTerm
     ]
 );
 
@@ -191,6 +194,9 @@ fn main() {
         // 覆盖存在 shortcuts.json（锁库时也能在这里读到），开库后再以库内值为准。
         let shortcuts = store.load_shortcuts();
         shortcuts::apply(cx, &shortcuts);
+        // 原生菜单栏：macOS 显示在系统顶部菜单栏，Windows / Linux 仅存数据。
+        // 必须在快捷键生效之后安装，菜单项右侧才会显示对应按键。
+        app::install_native_menus(cx);
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -199,12 +205,13 @@ fn main() {
             ))),
             titlebar: Some(rgpui::TitlebarOptions {
                 title: Some("RuTerm".into()),
-                // 隐藏系统标题栏，改由应用自绘（品牌 + 菜单 + 窗口控制按钮）。
-                appears_transparent: true,
-                ..Default::default()
+                // 隐藏系统标题栏，改由应用自绘；沿用框架 TitleBar 的透明标题栏参数，
+                // macOS 红绿灯位置（9,9）与 34px 自绘标题栏对齐。
+                ..rgpui::title_bar::TitleBar::title_bar_options()
             }),
             // Windows 下让标题栏自行处理拖拽与双击（自绘栏注册 WM_NCHITTEST 命中区）；
-            // Linux 下则在自绘标题栏里显式接管 start_window_move（见 title_bar.rs）。
+            // Linux / macOS 的 WindowControlArea 不生效，自绘标题栏显式接管
+            // start_window_move / titlebar_double_click（见 title_bar.rs）。
             app_owns_titlebar_drag: true,
             // Wayland 下用 app_id 标识窗口：合成器据此分组任务栏图标、匹配
             // 窗口规则，xdg-activation 请求也会带上它（托盘恢复窗口时提示

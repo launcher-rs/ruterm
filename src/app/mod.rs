@@ -1,8 +1,10 @@
 //! 应用层：RuTermApp 状态、生命周期（建库 / 解锁 / 挂载）与根渲染调度。
 //! 功能实现按模块拆在同目录：tabs / connect / files / forwards / hosts / settings 等。
 
+mod app_menu;
 mod appearance;
 
+pub(crate) use app_menu::install_native_menus;
 pub(crate) use appearance::apply_ui_theme_name;
 mod completion;
 mod connect;
@@ -810,7 +812,7 @@ impl RuTermApp {
         self.vault_opening = true;
         cx.spawn(async move |this, cx| {
             // 库文件在数据目录还是原样，先探测主密钥是否可得。
-            let keyring_key = match crate::vault::load_or_create_master_key() {
+            let keyring_key = match crate::vault::load_or_create_master_key(&mode) {
                 Ok(key) => Some(key),
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -1064,6 +1066,7 @@ impl RuTermApp {
                         this.shortcuts = prefs;
                         this.store.save_shortcuts_mirror(&this.shortcuts);
                         crate::shortcuts::apply(cx, &this.shortcuts);
+                        crate::app::install_native_menus(cx);
                         this.refresh_shortcut_inputs(cx);
                         cx.notify();
                     }
@@ -1985,6 +1988,8 @@ impl Render for RuTermApp {
             .on_action(cx.listener(Self::terminal_copy_action))
             .on_action(cx.listener(Self::terminal_copy_text_action))
             .on_action(cx.listener(Self::terminal_paste_action))
+            .on_action(cx.listener(Self::show_about_action))
+            .on_action(cx.listener(Self::quit_ru_term_action))
             // 捕获阶段先看到回车：断开的终端已写不到远端，回车要用来重连而不是被它吞掉。
             .capture_key_down(cx.listener(Self::capture_session_key))
             .child(self.render_title_bar(window, cx))

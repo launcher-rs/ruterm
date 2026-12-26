@@ -108,7 +108,7 @@ impl RuTermApp {
                 let salt = crate::vault::load_or_create_salt(&salt_path)?;
                 let hexkey = crate::vault::derive_key(&salt, &password)?;
                 let vault = Vault::open(&mode, hexkey.clone(), runtime.clone()).await?;
-                let keyring_key = crate::vault::load_or_create_master_key().ok();
+                let keyring_key = crate::vault::load_or_create_master_key(&mode).ok();
                 let hosts =
                     Self::after_vault_open(&vault, &mode, keyring_key.as_deref(), &json_hosts)
                         .await?;
@@ -402,17 +402,19 @@ impl RuTermApp {
                 };
                 (crate::vault::UnlockBackend::Passphrase, hexkey, Some(salt))
             }
-            MasterPasswordAction::Cancel => match crate::vault::load_or_create_master_key() {
-                Ok(hexkey) => (crate::vault::UnlockBackend::Keyring, hexkey, None),
-                Err(error) => {
-                    fail(
-                        self,
-                        SharedString::from(format!("系统凭据管理器不可用：{error}")),
-                        cx,
-                    );
-                    return;
+            MasterPasswordAction::Cancel => {
+                match crate::vault::load_or_create_master_key(&self.mode) {
+                    Ok(hexkey) => (crate::vault::UnlockBackend::Keyring, hexkey, None),
+                    Err(error) => {
+                        fail(
+                            self,
+                            SharedString::from(format!("系统凭据管理器不可用：{error}")),
+                            cx,
+                        );
+                        return;
+                    }
                 }
-            },
+            }
         };
         let Some(vault) = self.vault.take() else {
             self.status = "加密库尚未就绪，无法更改主密码".into();
@@ -633,7 +635,7 @@ impl RuTermApp {
         let mode = self.mode.clone();
         let runtime = rgpui::tokio::Tokio::handle(cx);
         cx.spawn(async move |this, cx| {
-            let Ok(key) = crate::vault::load_or_create_master_key() else {
+            let Ok(key) = crate::vault::load_or_create_master_key(&mode) else {
                 return;
             };
             if let Ok(vault) = Vault::open(&mode, key.clone(), runtime).await {

@@ -169,8 +169,9 @@ impl RuTermApp {
             })
             .detach();
         }
-        // 托盘菜单不在渲染树里，得显式重建一次才会取到新语言的词条。
+        // 托盘菜单与原生菜单栏不在渲染树里，得显式重建一次才会取到新语言的词条。
         self.sync_tray(cx);
+        crate::app::install_native_menus(cx);
         cx.notify();
     }
 

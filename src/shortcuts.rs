@@ -9,6 +9,8 @@
 //!   `Ctrl+B`、readline 的 `Ctrl+W` / `Ctrl+N` / `Ctrl+T` 不会被应用快捷键吞掉；
 //!   「终端内查找」显式豁免，保持终端内可唤起。
 //! - 带 Shift / Alt 的组合（如 `Ctrl+Shift+B`）不产生放行抢占，终端里仍走应用动作。
+//! - macOS 默认用 `Cmd+*`（canonical 串 `cmd-*`），不占用 shell 的 `Ctrl+字母`；
+//!   固定剪贴板绑定也换成 `Cmd+C` / `Cmd+V`，终端里 `Ctrl+C` 原样作为 `^C` 送出。
 //! - Esc 关闭弹窗、终端复制粘贴、Tab 补全放行属于固定绑定，不开放配置。
 
 use std::any::TypeId;
@@ -116,6 +118,11 @@ impl ShortcutAction {
     }
 
     /// 默认键位（按优先级排列；恢复默认时整组还原）。
+    ///
+    /// Windows / Linux 用 Ctrl；macOS 按平台惯例用 Cmd（`cmd-*`），只在标签切换等
+    /// 被系统占用的组合上保留 Ctrl。存 canonical 串（`cmd-*` / `ctrl-*`），不写
+    /// `secondary-`：后者解析后的 canonical 形态随平台变化，会让覆盖比对失配。
+    #[cfg(not(target_os = "macos"))]
     pub fn defaults(self) -> &'static [&'static str] {
         match self {
             Self::ToggleSidebar => &["ctrl-b"],
@@ -137,6 +144,34 @@ impl ShortcutAction {
             Self::MacroManager => &["ctrl-shift-m"],
             Self::ToggleSnippetPanel => &["ctrl-shift-s"],
             Self::ToggleHistoryPanel => &["ctrl-shift-h"],
+        }
+    }
+
+    /// macOS 默认键位：Cmd 为主修饰键；`Cmd+Tab` 被系统应用切换占用，
+    /// 标签切换保留 `Ctrl+Tab` / `Ctrl+PageUp|PageDown`。
+    #[cfg(target_os = "macos")]
+    pub fn defaults(self) -> &'static [&'static str] {
+        // canonical 串里 cmd 排在 shift 之后（`canonical_trigger` 的固定顺序）。
+        match self {
+            Self::ToggleSidebar => &["cmd-b"],
+            Self::ToggleFilePanel => &["shift-cmd-b"],
+            Self::ToggleLocalPanel => &["shift-cmd-l"],
+            Self::ToggleTheme => &["cmd-t"],
+            Self::LockVault => &["shift-cmd-k"],
+            Self::NewHost => &["cmd-n"],
+            Self::NewLocalTerminal => &["shift-cmd-t"],
+            Self::NewRemoteDesktop => &["shift-cmd-r"],
+            Self::NextTab => &["ctrl-tab", "ctrl-pagedown"],
+            Self::PrevTab => &["ctrl-shift-tab", "ctrl-pageup"],
+            Self::CloseTab => &["cmd-w", "shift-cmd-w"],
+            Self::OpenSettings => &["cmd-,"],
+            Self::FindInTerminal => &["cmd-f"],
+            Self::OpenForward => &["shift-cmd-f"],
+            Self::SplitRight => &["shift-cmd-d"],
+            Self::SplitDown => &["shift-cmd-e"],
+            Self::MacroManager => &["shift-cmd-m"],
+            Self::ToggleSnippetPanel => &["shift-cmd-s"],
+            Self::ToggleHistoryPanel => &["shift-cmd-h"],
         }
     }
 
@@ -275,6 +310,8 @@ fn default_keys(action: ShortcutAction) -> Vec<String> {
 }
 
 /// 界面固定占用 / 终端与系统级的组合：不允许分配给应用动作。
+/// Ctrl 与 Cmd 两套剪贴板键都列上（Windows/Linux 用 Ctrl，macOS 用 Cmd），
+/// macOS 的 Cmd+Q 退出也被占用。
 const FIXED_KEYS: &[&str] = &[
     "tab",
     "shift-tab",
@@ -283,6 +320,12 @@ const FIXED_KEYS: &[&str] = &[
     "ctrl-v",
     "ctrl-shift-c",
     "ctrl-shift-v",
+    "cmd-c",
+    "cmd-v",
+    "shift-cmd-c",
+    "shift-cmd-v",
+    "cmd-q",
+    "cmd-tab",
     "shift-insert",
     "alt-f4",
     "alt-tab",
@@ -324,8 +367,11 @@ pub fn validate_keystroke(keystroke: &Keystroke) -> Result<String, String> {
     if keystroke.key.is_empty() {
         return Err("格式不对：应为 ctrl-alt-1 这样的组合键".into());
     }
-    if !is_fkey(&keystroke.key) && !keystroke.modifiers.control && !keystroke.modifiers.alt {
-        return Err("必须带 Ctrl 或 Alt（或用 F1–F12）".into());
+    let has_primary = keystroke.modifiers.control
+        || keystroke.modifiers.alt
+        || (cfg!(target_os = "macos") && keystroke.modifiers.platform);
+    if !is_fkey(&keystroke.key) && !has_primary {
+        return Err("必须带 Ctrl、Cmd 或 Alt（或用 F1–F12）".into());
     }
     let canonical = canonical_keystroke(keystroke);
     if FIXED_KEYS.contains(&canonical.as_str()) {
@@ -397,20 +443,12 @@ pub fn app_bindings(prefs: &ShortcutPrefs) -> Vec<KeyBinding> {
 }
 
 fn fixed_bindings() -> Vec<KeyBinding> {
-    vec![
+    let mut bindings = vec![
         // Tab 在 rgpui 的 Root 上下文里被绑成焦点切换，而按键绑定分发早于 on_key_down，
         // 终端元素因此永远收不到 \x09（shell 补全失效）。在 Terminal 上下文用 NoAction
         // 抢占：它比 Root 更深，分发解析到它就停止，按键原样落到 on_key_down 转发给 PTY。
         KeyBinding::new("tab", NoAction {}, Some("Terminal")),
         KeyBinding::new("shift-tab", NoAction {}, Some("Terminal")),
-        // 终端复制粘贴：只在终端持有焦点时生效。Ctrl+C 走「有选区复制、无选区
-        // 中断」的经典终端语义；Ctrl+Shift+C 永远只复制，避免误发 ^C。
-        // Ctrl+V 被抢占后不会再作为 ^V 送给 shell，与 Windows Terminal 一致。
-        KeyBinding::new("ctrl-c", crate::TerminalCopy, Some("Terminal")),
-        KeyBinding::new("ctrl-shift-c", crate::TerminalCopyText, Some("Terminal")),
-        KeyBinding::new("ctrl-v", crate::TerminalPaste, Some("Terminal")),
-        KeyBinding::new("ctrl-shift-v", crate::TerminalPaste, Some("Terminal")),
-        KeyBinding::new("shift-insert", crate::TerminalPaste, Some("Terminal")),
         // 就地改标签名时 Esc 取消（与查找条同一套路，不影响终端里的 Esc）。
         KeyBinding::new("escape", crate::CancelRename, Some("TabRename")),
         // 设置弹窗 / 主机表单：Esc 关闭（输入框持有焦点时也生效）。
@@ -429,11 +467,33 @@ fn fixed_bindings() -> Vec<KeyBinding> {
         // 键宏 / 片段 / 历史：Esc 只在各自弹窗内关闭。
         KeyBinding::new("escape", crate::CloseSnippetEditor, Some("SnippetEditor")),
         KeyBinding::new("escape", crate::CloseCommandHistory, Some("CommandHistory")),
-    ]
+    ];
+    // 终端剪贴板与退出键按平台区分：
+    // - macOS：Cmd+C 只复制选区（不打断 shell），Ctrl+C 不绑定、原样作为 ^C 送给 shell；
+    //   Cmd+V 粘贴；Cmd+Q 退出。
+    // - Windows / Linux：Ctrl+C 走「有选区复制、无选区中断」的经典终端语义；
+    //   Ctrl+Shift+C 永远只复制，避免误发 ^C；Ctrl+V 被抢占后不再作为 ^V 送给 shell。
+    #[cfg(target_os = "macos")]
+    bindings.extend([
+        KeyBinding::new("cmd-c", crate::TerminalCopyText, Some("Terminal")),
+        KeyBinding::new("shift-cmd-c", crate::TerminalCopyText, Some("Terminal")),
+        KeyBinding::new("cmd-v", crate::TerminalPaste, Some("Terminal")),
+        KeyBinding::new("shift-cmd-v", crate::TerminalPaste, Some("Terminal")),
+        KeyBinding::new("cmd-q", crate::QuitRuTerm, None),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    bindings.extend([
+        KeyBinding::new("ctrl-c", crate::TerminalCopy, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-c", crate::TerminalCopyText, Some("Terminal")),
+        KeyBinding::new("ctrl-v", crate::TerminalPaste, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-v", crate::TerminalPaste, Some("Terminal")),
+        KeyBinding::new("shift-insert", crate::TerminalPaste, Some("Terminal")),
+    ]);
+    bindings
 }
 
 /// 应用自己注册过的动作类型（重绑时据此把它们从现有 keymap 里摘掉，保留库绑定）。
-fn app_action_type_ids() -> [TypeId; 31] {
+fn app_action_type_ids() -> [TypeId; 33] {
     [
         TypeId::of::<crate::ToggleSidebar>(),
         TypeId::of::<crate::ToggleFilePanel>(),
@@ -466,6 +526,8 @@ fn app_action_type_ids() -> [TypeId; 31] {
         TypeId::of::<crate::CloseMacroManager>(),
         TypeId::of::<crate::CloseSnippetEditor>(),
         TypeId::of::<crate::CloseCommandHistory>(),
+        TypeId::of::<crate::ShowAbout>(),
+        TypeId::of::<crate::QuitRuTerm>(),
     ]
 }
 
@@ -515,7 +577,7 @@ mod tests {
         }
         for key in [
             "格式不对：应为 ctrl-alt-1 这样的组合键",
-            "必须带 Ctrl 或 Alt（或用 F1–F12）",
+            "必须带 Ctrl、Cmd 或 Alt（或用 F1–F12）",
             "该组合已被终端或系统占用",
             "该组合已被应用快捷键占用",
             "与「{label}」冲突",
@@ -558,7 +620,7 @@ mod tests {
         assert_eq!(ok("ctrl-shift-b").as_deref(), Ok("ctrl-shift-b"));
         assert_eq!(ok("f5").as_deref(), Ok("f5"));
         assert_eq!(ok("ctrl-,").as_deref(), Ok("ctrl-,"));
-        // 不带 Ctrl / Alt 的普通键会在打字时误触发。
+        // 不带主修饰键的普通键会在打字时误触发。
         assert!(ok("a").is_err());
         assert!(ok("shift-a").is_err());
         // 终端 / 界面 / 系统固定占用。
@@ -567,6 +629,15 @@ mod tests {
         assert!(ok("tab").is_err());
         assert!(ok("escape").is_err());
         assert!(ok("alt-f4").is_err());
+        #[cfg(target_os = "macos")]
+        {
+            // macOS 接受 Cmd 作为主修饰键；Cmd+C / Cmd+Q 属于固定占用。
+            assert_eq!(ok("cmd-b").as_deref(), Ok("cmd-b"));
+            assert!(ok("cmd-c").is_err());
+            assert!(ok("cmd-q").is_err());
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(ok("cmd-b").is_err(), "非 macOS 不接受单独的 Cmd/Win");
     }
 
     #[test]
@@ -580,8 +651,9 @@ mod tests {
         let restored = ShortcutPrefs::from_json(&prefs.to_json());
         assert_eq!(restored, prefs);
 
-        // 与默认值相同的覆盖不落盘。
-        prefs.set_keys(ShortcutAction::ToggleSidebar, vec!["ctrl-b".into()]);
+        // 与默认值相同的覆盖不落盘（默认键位按平台区分）。
+        let default_key = ShortcutAction::ToggleSidebar.defaults()[0].to_string();
+        prefs.set_keys(ShortcutAction::ToggleSidebar, vec![default_key]);
         assert!(prefs.is_default(ShortcutAction::ToggleSidebar));
         assert!(prefs.overrides.is_empty());
 
@@ -597,14 +669,17 @@ mod tests {
 
     #[test]
     fn sanitize_drops_unknown_and_bad_entries() {
-        let raw = r#"{
-            "overrides": {
-                "toggle_sidebar": ["ctrl-alt-b", "ctrl-alt-b", "a", "ctrl-c"],
-                "no_such_action": ["ctrl-alt-x"],
-                "split_right": ["ctrl-shift-d"]
-            }
-        }"#;
-        let prefs = ShortcutPrefs::from_json(raw);
+        let raw = format!(
+            r#"{{
+                "overrides": {{
+                    "toggle_sidebar": ["ctrl-alt-b", "ctrl-alt-b", "a", "ctrl-c"],
+                    "no_such_action": ["ctrl-alt-x"],
+                    "split_right": ["{}"]
+                }}
+            }}"#,
+            ShortcutAction::SplitRight.defaults()[0]
+        );
+        let prefs = ShortcutPrefs::from_json(&raw);
         assert_eq!(
             prefs.keys_for(ShortcutAction::ToggleSidebar),
             ["ctrl-alt-b"]
@@ -622,12 +697,13 @@ mod tests {
     #[test]
     fn conflict_detection_tracks_overrides() {
         let prefs = ShortcutPrefs::default();
+        let default_key = ShortcutAction::ToggleSidebar.defaults()[0];
         assert_eq!(
-            prefs.owner_of("ctrl-b"),
+            prefs.owner_of(default_key),
             Some(ShortcutAction::ToggleSidebar)
         );
         let prefs = prefs_with(ShortcutAction::ToggleSidebar, &["ctrl-alt-b"]);
-        assert_eq!(prefs.owner_of("ctrl-b"), None, "旧键位改绑后应释放");
+        assert_eq!(prefs.owner_of(default_key), None, "旧键位改绑后应释放");
         assert_eq!(
             prefs.owner_of("ctrl-alt-b"),
             Some(ShortcutAction::ToggleSidebar)
@@ -649,7 +725,15 @@ mod tests {
 
     #[test]
     fn bindings_pass_through_ctrl_b_in_terminal_context() {
-        let bindings = app_bindings(&ShortcutPrefs::default());
+        // 显式绑定到 Ctrl 组合，避免 macOS 默认 Cmd 键位让断言失去覆盖。
+        let mut prefs = ShortcutPrefs::default();
+        prefs.set_keys(ShortcutAction::ToggleSidebar, vec!["ctrl-b".into()]);
+        prefs.set_keys(
+            ShortcutAction::CloseTab,
+            vec!["ctrl-w".into(), "ctrl-shift-w".into()],
+        );
+        prefs.set_keys(ShortcutAction::FindInTerminal, vec!["ctrl-f".into()]);
+        let bindings = app_bindings(&prefs);
         let has = |key: &str, action: &str, context: &str| {
             bindings.iter().any(|binding| {
                 let keys: Vec<String> = binding

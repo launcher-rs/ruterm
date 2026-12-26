@@ -8,9 +8,11 @@
 //! 负责"最敏感的那一列"。
 //!
 //! 解锁后端有两档（[`UnlockBackend`]）：
-//! - **keyring**：主密钥为 32 随机字节的十六进制串，只保存在操作系统凭据管理器
-//!   （Windows 凭据管理器 / macOS 钥匙串 / Linux libsecret）中，不落盘、不入库；
-//!   首次运行时自动生成并写入。全局模式默认走这一档，启动零输入。
+//! - **keyring**：主密钥为 32 随机字节的十六进制串，保存在操作系统凭据管理器
+//!   （Windows 凭据管理器 / Linux libsecret）中，不落盘、不入库；首次运行时自动
+//!   生成并写入。macOS 因钥匙串授权绑定二进制签名（未签名构建每次访问旧条目都会
+//!   弹系统授权框），改存数据目录下 0600 权限的 `master.key`。全局模式默认走这档，
+//!   启动零输入。
 //! - **passphrase**：用户自定义主密码经 Argon2id 派生（盐明文存放
 //!   `kdf-salt.bin`，是公开参数）。便携模式强制此档——库文件可随 `data/`
 //!   拷往其他机器，凭口令解锁；全局模式亦可主动"设置主密码"迁移过来。
@@ -290,10 +292,19 @@ mod field {
     }
 }
 
-/// 从凭据管理器读取 keyring 档主密钥；没有条目时生成随机密钥并写入。
+/// 生成 32 字节随机主密钥（64 位十六进制串）。
+fn generate_master_key() -> Result<String> {
+    let mut buf = [0u8; 32];
+    getrandom::fill(&mut buf).context("生成随机主密钥失败")?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 读取 keyring 档主密钥；没有条目时生成随机密钥并写入。
 ///
 /// 若已有条目但格式非法，直接报错而不是覆盖——覆盖会让旧库永久无法解密。
-pub fn load_or_create_master_key() -> Result<String> {
+/// Windows / Linux 存系统凭据管理器；macOS 走文件分支（见下一个同名函数）。
+#[cfg(not(target_os = "macos"))]
+pub fn load_or_create_master_key(_mode: &StorageMode) -> Result<String> {
     let entry = Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).context("无法访问系统凭据管理器")?;
     match entry.get_password() {
         Ok(hex) if valid_hex_key(&hex) => Ok(hex),
@@ -301,9 +312,7 @@ pub fn load_or_create_master_key() -> Result<String> {
             "系统凭据管理器中的 ruterm 主密钥条目格式无效，为避免旧库无法解密，已拒绝自动覆盖"
         ),
         Err(keyring::Error::NoEntry) => {
-            let mut buf = [0u8; 32];
-            getrandom::fill(&mut buf).context("生成随机主密钥失败")?;
-            let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+            let hex = generate_master_key()?;
             entry
                 .set_password(&hex)
                 .context("写入主密钥到系统凭据管理器失败")?;
@@ -311,6 +320,98 @@ pub fn load_or_create_master_key() -> Result<String> {
         }
         Err(error) => Err(anyhow::Error::new(error).context("读取主密钥失败")),
     }
+}
+
+/// macOS：主密钥存数据目录下的 0600 权限文件，避免未签名构建每次访问钥匙串弹授权框。
+///
+/// macOS 钥匙串条目的访问控制绑定二进制签名：CI / 每次重新编译 / 升级换包后
+/// 读取旧条目都会弹系统授权框。旧版本把主密钥存在钥匙串里：若密钥文件缺失
+/// 但已有凭据库，这里读取一次钥匙串（可能弹一次授权框）并落到密钥文件，
+/// 之后启动不再碰钥匙串。
+#[cfg(target_os = "macos")]
+pub fn load_or_create_master_key(mode: &StorageMode) -> Result<String> {
+    const MASTER_KEY_FILE: &str = "master.key";
+    let path = mode.dir().join(MASTER_KEY_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let hex = text.trim().to_string();
+            anyhow::ensure!(
+                valid_hex_key(&hex),
+                "本机主密钥文件格式无效（{}），为避免旧库无法解密，已拒绝自动覆盖",
+                path.display()
+            );
+            return Ok(hex);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("读取主密钥文件 {} 失败", path.display()));
+        }
+    }
+    if mode.db_path().try_exists()? {
+        let entry =
+            Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).context("无法访问系统凭据管理器")?;
+        match entry.get_password() {
+            Ok(hex) if valid_hex_key(&hex) => {
+                write_master_key_file(&path, &hex)?;
+                return Ok(hex);
+            }
+            Ok(_) => anyhow::bail!(
+                "系统凭据管理器中的 ruterm 主密钥条目格式无效，为避免旧库无法解密，已拒绝自动覆盖"
+            ),
+            Err(keyring::Error::NoEntry) => anyhow::bail!(
+                "凭据库已存在但缺少主密钥（{}），无法自动恢复",
+                path.display()
+            ),
+            Err(error) => return Err(anyhow::Error::new(error).context("读取主密钥失败")),
+        }
+    }
+    let hex = generate_master_key()?;
+    write_master_key_file(&path, &hex)?;
+    Ok(hex)
+}
+
+/// 独占创建 0600 主密钥文件并原子改名（macOS）。
+#[cfg(target_os = "macos")]
+fn write_master_key_file(path: &Path, hex: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建 {}", parent.display()))?;
+    }
+    let mut suffix = [0u8; 4];
+    getrandom::fill(&mut suffix).context("生成临时文件名失败")?;
+    let temp = path.with_file_name(format!(
+        ".{}.{:02x}{:02x}{:02x}{:02x}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("master.key"),
+        suffix[0],
+        suffix[1],
+        suffix[2],
+        suffix[3]
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .with_context(|| format!("创建 {} 失败", temp.display()))?;
+        file.write_all(hex.as_bytes())
+            .with_context(|| format!("写入 {} 失败", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("落盘 {} 失败", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("改名 {} → {} 失败", temp.display(), path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// 读取（或首次生成）Argon2 派生盐；盐是公开参数，明文存放即可。

@@ -208,6 +208,7 @@ impl RuTermApp {
             state.shortcut_error = None;
         }
         shortcuts::apply(cx, &self.shortcuts);
+        crate::app::install_native_menus(cx);
         self.persist_shortcuts(cx);
         cx.notify();
     }

@@ -2,7 +2,7 @@
 
 use rgpui::prelude::*;
 use rgpui::theme::ThemeRegistry;
-use rgpui::title_bar::TITLE_BAR_HEIGHT;
+use rgpui::title_bar::{TITLE_BAR_HEIGHT, TITLE_BAR_LEFT_PADDING};
 use rgpui::{
     AnyElement, Button, ButtonVariants, Context, DropdownMenu, FontWeight, Hsla, Icon, IconName,
     InteractiveElement, IntoElement, MouseButton, ParentElement, PopupMenu, PopupMenuItem,
@@ -215,10 +215,21 @@ impl RuTermApp {
             tr!(cx, "主密码档 · 已解锁")
         };
         let entity = cx.entity();
-        // Linux 客户端装饰下没有系统标题栏可拖：拖拽与双击最大化由应用接管。
-        // 状态放在窗口级实体里，跨帧保留按下的中间态（与框架 TitleBar 同套路）。
+        // Windows 上拖拽与双击交给 `WindowControlArea` 的 WM_NCHITTEST；其余平台
+        // `WindowControlArea` 不生效（rgpui：Linux / macOS 后端不读取），由应用接管：
+        // 按下记状态、移动时 `start_window_move`，双击缩放（macOS 走
+        // `titlebar_double_click`，与框架 TitleBar 同套路）。状态放在窗口级实体里，
+        // 跨帧保留按下的中间态。
         let drag = window.use_state(cx, |_, _| TitleBarDrag::default());
-        let is_linux = cfg!(any(target_os = "linux", target_os = "freebsd"));
+        let is_windows = cfg!(target_os = "windows");
+        let is_macos = cfg!(target_os = "macos");
+        let app_owns_drag = !is_windows;
+        // macOS 红绿灯占左侧 80px（框架常量）；全屏时红绿灯隐藏，恢复常规左边距。
+        let left_padding = if is_macos && window.is_fullscreen() {
+            px(12.0)
+        } else {
+            TITLE_BAR_LEFT_PADDING
+        };
 
         // 会话菜单：新建主机、本地终端、标签切换、侧栏折叠、设置入口、托盘与退出。
         // 前六项挂 action（而非 on_click）：rgpui 会按键绑定在项右侧自动显示
@@ -624,7 +635,7 @@ impl RuTermApp {
             .w_full()
             .h(TITLE_BAR_HEIGHT)
             .items_center()
-            .pl(px(12.0))
+            .pl(left_padding)
             .border_b_1()
             .border_color(bar_border)
             .bg(bar_bg)
@@ -638,10 +649,12 @@ impl RuTermApp {
                     .gap_2()
                     .pr_3()
                     .flex_shrink_0()
-                    .window_control_area(WindowControlArea::Drag)
-                    // Linux 的 WindowControlArea 是空实现：按下记状态、移动时才
-                    // 交给合成器；双击标题栏切换最大化（框架 TitleBar 同款）。
-                    .when(is_linux, |this| {
+                    .when(is_windows, |this| {
+                        this.window_control_area(WindowControlArea::Drag)
+                    })
+                    // Linux / macOS 的 WindowControlArea 是空实现：按下记状态、
+                    // 移动时交给平台；双击标题栏切换最大化（框架 TitleBar 同款）。
+                    .when(app_owns_drag, |this| {
                         this.on_mouse_down(
                             MouseButton::Left,
                             window.listener_for(&drag, |state, _, _, _| {
@@ -666,7 +679,13 @@ impl RuTermApp {
                                 window.start_window_move();
                             }
                         }))
-                        .on_double_click(|_, window, _| window.zoom_window())
+                        .on_double_click(|_, window, _| {
+                            if cfg!(target_os = "macos") {
+                                window.titlebar_double_click();
+                            } else {
+                                window.zoom_window();
+                            }
+                        })
                     })
                     .child(
                         div()
@@ -708,8 +727,10 @@ impl RuTermApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag)
-                    .when(is_linux, |this| {
+                    .when(is_windows, |this| {
+                        this.window_control_area(WindowControlArea::Drag)
+                    })
+                    .when(app_owns_drag, |this| {
                         this.on_mouse_down(
                             MouseButton::Left,
                             window.listener_for(&drag, |state, _, _, _| {
@@ -734,7 +755,13 @@ impl RuTermApp {
                                 window.start_window_move();
                             }
                         }))
-                        .on_double_click(|_, window, _| window.zoom_window())
+                        .on_double_click(|_, window, _| {
+                            if cfg!(target_os = "macos") {
+                                window.titlebar_double_click();
+                            } else {
+                                window.zoom_window();
+                            }
+                        })
                     }),
             )
             // 右侧：锁定入口 + 细分隔线 + 系统窗口按钮。
@@ -761,38 +788,41 @@ impl RuTermApp {
                     }),
             )
             // 内容按钮与窗口按钮之间的细分隔线，明确"这是两条不同的按钮带"。
-            .child(div().w(px(1.0)).h(px(16.0)).flex_shrink_0().bg(bar_border))
-            .child(Self::window_control(
-                "win-minimize",
-                IconName::WindowMinimize,
-                WindowControlAction::Minimize,
-                fg,
-                plain_hover_bg,
-                plain_active_bg,
-                plain_hover_fg,
-            ))
-            .child(Self::window_control(
-                "win-maximize",
-                if maximized {
-                    IconName::WindowRestore
-                } else {
-                    IconName::WindowMaximize
-                },
-                WindowControlAction::Maximize,
-                fg,
-                plain_hover_bg,
-                plain_active_bg,
-                plain_hover_fg,
-            ))
-            .child(Self::window_control(
-                "win-close",
-                IconName::WindowClose,
-                WindowControlAction::Close,
-                fg,
-                close_hover_bg,
-                close_active_bg,
-                close_hover_fg,
-            ))
+            // macOS 用系统红绿灯，自绘的三个窗口按钮与分隔线一并省略。
+            .when(!is_macos, |this| {
+                this.child(div().w(px(1.0)).h(px(16.0)).flex_shrink_0().bg(bar_border))
+                    .child(Self::window_control(
+                        "win-minimize",
+                        IconName::WindowMinimize,
+                        WindowControlAction::Minimize,
+                        fg,
+                        plain_hover_bg,
+                        plain_active_bg,
+                        plain_hover_fg,
+                    ))
+                    .child(Self::window_control(
+                        "win-maximize",
+                        if maximized {
+                            IconName::WindowRestore
+                        } else {
+                            IconName::WindowMaximize
+                        },
+                        WindowControlAction::Maximize,
+                        fg,
+                        plain_hover_bg,
+                        plain_active_bg,
+                        plain_hover_fg,
+                    ))
+                    .child(Self::window_control(
+                        "win-close",
+                        IconName::WindowClose,
+                        WindowControlAction::Close,
+                        fg,
+                        close_hover_bg,
+                        close_active_bg,
+                        close_hover_fg,
+                    ))
+            })
             .into_any_element()
     }
 }

@@ -177,6 +177,7 @@
  "当前主密码": "Current master password",
  "当前主题：{theme}": "Current theme: {theme}",
  "当前由系统凭据管理器免密解锁，开箱即用。建议设置主密码：库文件可凭口令带往其他机器，他人取到文件也无法读取；忘记主密码将无法恢复数据。": "Right now the vault unlocks without a password through the system credential manager. Setting a master password is recommended: the vault file can then travel to another machine, anyone holding only the file still cannot read it, and losing the password means losing the data.",
+ "必须带 Ctrl、Cmd 或 Alt（或用 F1–F12）": "Must include Ctrl, Cmd, or Alt (or use F1–F12)",
  "必须带 Ctrl 或 Alt（或用 F1–F12）": "Must include Ctrl or Alt (or use F1–F12)",
  "恢复 One Dark": "Restore One Dark",
  "打开": "Open",
