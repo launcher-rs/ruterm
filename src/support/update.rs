@@ -41,6 +41,12 @@ pub(crate) use rgpui_extra::updater::{
 /// 构造更新配置。默认直连，只有偏好里显式开启镜像才走中转。
 pub(crate) fn updater_config(use_mirrors: bool, custom_mirrors: Vec<String>) -> Config {
     let mut config = Config::new("launcher-rs/ruterm", "ruterm");
+    // macOS 发布包是 RuTerm.app，包内可执行文件名为 RuTerm；更新包按该名字取新二进制，
+    // 并在原位替换 .app/Contents/MacOS/RuTerm。
+    #[cfg(target_os = "macos")]
+    {
+        config.executable_name = "RuTerm".to_string();
+    }
     config.provider = updater_provider();
     config.user_agent = "ruterm-updater/1.0".to_string();
     config.use_mirrors = use_mirrors;

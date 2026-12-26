@@ -207,7 +207,13 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist stage
-          cp pkg/ruterm stage/ruterm
+          if [ '${{ matrix.id }}' = 'macos' ]; then
+            # macOS 打成 RuTerm.app（可执行文件名 RuTerm，系统菜单栏才会显示 RuTerm）。
+            tag='${{ needs.prepare.outputs.tag }}'
+            bash scripts/bundle-macos.sh pkg/ruterm stage "${tag#v}"
+          else
+            cp pkg/ruterm stage/ruterm
+          fi
           cp README.md CHANGELOG.md LICENSE stage/
           tar -czf "dist/ruterm-${{ matrix.name }}.tar.gz" -C stage .
 
