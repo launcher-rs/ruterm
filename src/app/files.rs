@@ -3144,7 +3144,7 @@ impl RuTermApp {
                             .tab_index(-1)
                             .tooltip(tr!(
                                 cx,
-                                "向 bash / zsh 注入提示符钩子，用 OSC 7 上报 $PWD；只影响之后新建的会话，可在「设置 → 终端」关闭"
+                                "静默向 bash / zsh 注入提示符钩子，用 OSC 7 上报 $PWD；终端里不回显注入命令，只影响之后新建的会话，可在「设置 → 终端」关闭"
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_shell_integration(true, cx);

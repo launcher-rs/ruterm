@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use russh::Channel;
@@ -136,6 +137,89 @@ impl TerminalChannel {
             TerminalChannelState::Registered(id) if id == channel
         )
     }
+}
+
+/// 注入命令的 PTY 回显掩码。
+///
+/// 目录上报钩子不能改远端 rc 文件，只能在交互 shell 里执行；直接把命令写进
+/// PTY 会被远端回显成一长行，既刷屏又混淆用户视线。这里在注入前登记实际发送
+/// 的字节串，下行流里出现完全相同的回显就摘掉，分片到达也能拼齐再匹配。
+/// 只在这条命令的一段短时间内生效，不影响用户正常输入与任何其它输出。
+#[derive(Clone, Default)]
+pub struct InjectedEchoMask(Arc<Mutex<EchoMaskState>>);
+
+#[derive(Default)]
+struct EchoMaskState {
+    needle: Option<Vec<u8>>,
+    armed_at: Option<Instant>,
+    /// 跨分片暂存：可能尚未凑齐的回显前缀，也可能是普通输出。
+    buf: Vec<u8>,
+    /// 已经抹掉过一次完整回显：此后不再暂存前缀，避免把新提示符末尾的空格扣住。
+    matched: bool,
+}
+
+/// 超过这个时间还没等到回显（如远端关闭了 echo），就解除掩码并放行暂存字节。
+const ECHO_MASK_TTL: Duration = Duration::from_secs(5);
+
+impl InjectedEchoMask {
+    /// 登记即将写入 PTY 的注入行。
+    pub fn arm(&self, needle: Vec<u8>) {
+        let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        st.needle = Some(needle);
+        st.armed_at = Some(Instant::now());
+        st.buf.clear();
+        st.matched = false;
+    }
+
+    /// 主动解除掩码（如注入通道已关闭）。
+    pub fn disarm(&self) {
+        let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        st.needle = None;
+        st.armed_at = None;
+        st.buf.clear();
+    }
+
+    /// 从下行字节里摘掉注入行回显，其余原样返回。
+    pub fn strip(&self, data: &[u8]) -> Vec<u8> {
+        let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(needle) = st.needle.clone() else {
+            return data.to_vec();
+        };
+        if st.armed_at.is_some_and(|at| at.elapsed() > ECHO_MASK_TTL) {
+            st.needle = None;
+            st.armed_at = None;
+            let mut out = std::mem::take(&mut st.buf);
+            out.extend_from_slice(data);
+            return out;
+        }
+        if needle.is_empty() {
+            return data.to_vec();
+        }
+        st.buf.extend_from_slice(data);
+        while let Some(pos) = find_subslice(&st.buf, &needle) {
+            st.buf.drain(pos..pos + needle.len());
+            st.matched = true;
+        }
+        // 匹配完成前只保留可能是注入行前缀的最长后缀，其余立刻放行，避免拖延正常输出。
+        let keep = if st.matched {
+            0
+        } else {
+            let max_keep = needle.len().saturating_sub(1).min(st.buf.len());
+            (0..=max_keep)
+                .rev()
+                .find(|&n| st.buf[st.buf.len() - n..].starts_with(&needle[..n]))
+                .unwrap_or(0)
+        };
+        let split = st.buf.len() - keep;
+        st.buf.drain(..split).collect()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// 降级模式（无加密库）使用的旧 known_hosts 文件路径。
@@ -278,6 +362,8 @@ pub struct SshTerminalHandler {
     cwd: Option<mpsc::UnboundedSender<CwdHint>>,
     /// OSC 7 状态机：跨 `data()` 调用保持，处理分片到达的序列。
     osc7: Osc7Scan,
+    /// 注入命令的回显掩码：抹掉目录上报钩子的回显行。
+    echo_mask: InjectedEchoMask,
     /// 终端通道登记：非终端通道的字节不进终端（见 [`TerminalChannel`]）。
     terminal: TerminalChannel,
     /// 是否请求了 X11 转发：未开启时拒绝服务端反向开来的 x11 通道，避免绕过用户意图。
@@ -299,6 +385,7 @@ impl SshTerminalHandler {
         forwarded: mpsc::UnboundedSender<ForwardedTcpip>,
         zmodem: Option<ZmodemSink>,
         cwd: Option<mpsc::UnboundedSender<CwdHint>>,
+        echo_mask: InjectedEchoMask,
         terminal: TerminalChannel,
         x11_forward: bool,
         x11: mpsc::UnboundedSender<ForwardedX11>,
@@ -314,6 +401,7 @@ impl SshTerminalHandler {
             zmodem,
             cwd,
             osc7: Osc7Scan::default(),
+            echo_mask,
             terminal,
             x11_forward,
             x11,
@@ -535,10 +623,15 @@ impl client::Handler for SshTerminalHandler {
         if self.terminal.registered() && !self.terminal.is(channel) {
             return Ok(());
         }
-        // 先扫描 OSC 7（shell 工作目录上报），再决定是否转交 zmodem / 终端。
-        self.osc7.feed(data, &self.cwd);
-        if !self.divert_zmodem(data) {
-            self.feed.feed(data.to_vec());
+        // 先抹掉注入命令的回显，再扫描 OSC 7（shell 工作目录上报），
+        // 最后决定是否转交 zmodem / 终端。
+        let data = self.echo_mask.strip(data);
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.osc7.feed(&data, &self.cwd);
+        if !self.divert_zmodem(&data) {
+            self.feed.feed(data);
         }
         Ok(())
     }
@@ -558,9 +651,13 @@ impl client::Handler for SshTerminalHandler {
         }
         // stderr 与 stdout 在远端 PTY 下本就是同一条流，统一灌入终端；
         // OSC 7 只走 stdout，但扫描一下也无害（非 file:// 前缀会被丢弃）。
-        self.osc7.feed(data, &self.cwd);
-        if !self.divert_zmodem(data) {
-            self.feed.feed(data.to_vec());
+        let data = self.echo_mask.strip(data);
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.osc7.feed(&data, &self.cwd);
+        if !self.divert_zmodem(&data) {
+            self.feed.feed(data);
         }
         Ok(())
     }
@@ -604,5 +701,70 @@ impl client::Handler for SshTerminalHandler {
         self.feed.end_session();
         let _ = self.ended.send(());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ECHO_MASK_TTL, InjectedEchoMask};
+    use std::time::Instant;
+
+    const NEEDLE: &[u8] = b" __rc(){ printf '\\033]7;file://%s%s\\007'; }; __rc\r";
+    const PROMPT: &[u8] = b"lvm@lvm:~$ ";
+
+    fn expected() -> Vec<u8> {
+        let mut out = PROMPT.to_vec();
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(PROMPT);
+        out
+    }
+
+    #[test]
+    fn echo_mask_strips_injected_command() {
+        let mask = InjectedEchoMask::default();
+        mask.arm(NEEDLE.to_vec());
+        let mut echoed = PROMPT.to_vec();
+        echoed.extend_from_slice(NEEDLE);
+        echoed.extend_from_slice(b"\r\n");
+        echoed.extend_from_slice(PROMPT);
+        assert_eq!(mask.strip(&echoed), expected());
+    }
+
+    #[test]
+    fn echo_mask_handles_split_chunks() {
+        let mask = InjectedEchoMask::default();
+        mask.arm(NEEDLE.to_vec());
+        let mut echoed = PROMPT.to_vec();
+        echoed.extend_from_slice(NEEDLE);
+        echoed.extend_from_slice(b"\r\n");
+        echoed.extend_from_slice(PROMPT);
+        let mut out = Vec::new();
+        for chunk in echoed.chunks(7) {
+            out.extend_from_slice(&mask.strip(chunk));
+        }
+        assert_eq!(out, expected());
+    }
+
+    #[test]
+    fn echo_mask_passes_unrelated_output_through() {
+        let mask = InjectedEchoMask::default();
+        mask.arm(NEEDLE.to_vec());
+        let output = b"Last login: Sat Dec 26 10:24:56 2026 from 192.168.31.3\r\n";
+        assert_eq!(mask.strip(output), output.to_vec());
+        assert_eq!(
+            mask.strip(b"ls: cannot access 'a': No such file\r\n"),
+            b"ls: cannot access 'a': No such file\r\n"
+        );
+    }
+
+    #[test]
+    fn echo_mask_expires_and_flushes_pending() {
+        let mask = InjectedEchoMask::default();
+        mask.arm(NEEDLE.to_vec());
+        mask.0.lock().unwrap().armed_at =
+            Some(Instant::now() - ECHO_MASK_TTL - std::time::Duration::from_secs(1));
+        let tail = b"prefix of needle";
+        assert_eq!(mask.strip(tail), tail.to_vec());
+        assert_eq!(mask.strip(NEEDLE), NEEDLE.to_vec());
     }
 }

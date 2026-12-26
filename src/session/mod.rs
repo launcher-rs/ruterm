@@ -428,6 +428,8 @@ async fn run(
     // 原始上行绕过终端 IO 直接写通道（`rz` 命令与协议帧都不能经过行编辑）。
     let zmodem_sink = crate::protocols::ssh::zmodem_sink();
     let (raw_tx, raw_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // 注入命令的回显掩码：跟随终端目录的钩子写进 PTY 时不刷屏。
+    let echo_mask = crate::protocols::ssh::InjectedEchoMask::default();
     // 建连 → 认证 → 开 shell 整体限时：服务器不响应时应明确报超时，
     // 而不是让标签永远停在"正在连接"（拖住自动重连的退避节奏）。
     let setup = async {
@@ -503,6 +505,11 @@ async fn run(
                     Some(cwd_hint_tx.clone())
                 } else {
                     None
+                },
+                if is_target {
+                    echo_mask.clone()
+                } else {
+                    crate::protocols::ssh::InjectedEchoMask::default()
                 },
                 if is_target {
                     terminal_channel.clone()
@@ -658,7 +665,7 @@ async fn run(
     // 文件面板「跟随 / 定位」的目录来源：让远端 shell 自己用 OSC 7 上报 $PWD。
     // 只追加提示符钩子，失败或 shell 不认就原样留着按键解析兜底。
     if shell_integration {
-        install_cwd_report(&handle, &side, &raw_tx, &last_input).await;
+        install_cwd_report(&handle, &side, &raw_tx, &last_input, &echo_mask).await;
     }
 
     // 三条收场路径：远端通道结束、本地关标签、连接本身异常终止。
@@ -1588,6 +1595,7 @@ async fn install_cwd_report(
     side: &SideChannels,
     raw_tx: &mpsc::UnboundedSender<Vec<u8>>,
     last_input: &Arc<Mutex<Option<Instant>>>,
+    echo_mask: &crate::protocols::ssh::InjectedEchoMask,
 ) {
     let Some(shell) = login_shell(handle, side).await else {
         log::debug!("[shell_integration] 探测登录 shell 失败，沿用按键解析");
@@ -1599,6 +1607,7 @@ async fn install_cwd_report(
     }
     let tx = raw_tx.clone();
     let last_input = last_input.clone();
+    let echo_mask = echo_mask.clone();
     // 提示符（含 MOTD）落地后再写这行：太早发会接在用户已经敲了半行的命令后面。
     // 固定延时只对"连上就干等"的用户成立；用户已经开始敲键时推迟到输入静默
     // 一段时间再写，否则注入行会拼进半行命令、或写进已经进入的 vim / 嵌套
@@ -1622,7 +1631,13 @@ async fn install_cwd_report(
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        let _ = tx.send(format!("{SHELL_INTEGRATION}\r").into_bytes());
+        // 同一份字节既写进 PTY，也登记为回显掩码：远端把这行回显出来时
+        // 由 SSH 处理器从下行流里抹掉，终端只看得到干净的提示符。
+        let command = format!("{SHELL_INTEGRATION}\r");
+        echo_mask.arm(command.as_bytes().to_vec());
+        if tx.send(command.into_bytes()).is_err() {
+            echo_mask.disarm();
+        }
     });
 }
 
