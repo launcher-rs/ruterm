@@ -68,8 +68,9 @@ use rgpui::title_bar::window_border;
 use rgpui::{
     AnyElement, App, Button, ButtonVariants, ClickEvent, Context, Decorations, Entity, FocusHandle,
     Focusable, Hsla, Icon, IconName, Image, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Tooltip, Window, canvas, div, h_flex, px, relative, v_flex,
+    ParentElement, Point, Render, ScrollHandle, SharedString, SliderEvent, SliderState,
+    SliderValue, StatefulInteractiveElement, Styled, Tooltip, Window, canvas, div, h_flex, px,
+    relative, v_flex,
 };
 use rgpui_term::{InputOrigin, ThemeManager};
 
@@ -262,6 +263,8 @@ pub(crate) struct RuTermApp {
     shortcuts: crate::shortcuts::ShortcutPrefs,
     /// 自定义配色的 18 个十六进制输入框（前景 / 背景 / 普通 8 色 / 明亮 8 色）。
     custom_color_inputs: Vec<Entity<InputState>>,
+    /// 补全浮层透明度滑块（40% ~ 100%，5% 一档）。
+    completion_opacity_slider: Entity<SliderState>,
     /// 会话行为偏好（自动重连 / 连接超时），同样双层持久化。
     session_prefs: SessionPrefs,
     /// 端口转发规则（按连接保存，开关控制启停），同样双层持久化。
@@ -311,6 +314,8 @@ pub(crate) struct RuTermApp {
     /// 补全候选列表缓存（键：语言 / 会话平台 / 片段指纹）——每次按键都会取候选，
     /// 不能每次都重建 200+ 条。
     completion_cache: Option<(CompletionCacheKey, Vec<crate::completion::CompletionItem>)>,
+    /// 补全用的远端目录快照（按标签保存；命令执行后作废，下次补全重列）。
+    completion_dirs: Vec<CompletionDirSnapshot>,
     /// 侧边栏 ↔ 主区 的分隔面板状态（拖拽调整宽度 + 折叠/展开）。
     split_state: Entity<SplitPaneState>,
     /// 主区分屏（两个标签并排）；None＝单屏显示活动标签。
@@ -465,6 +470,25 @@ impl RuTermApp {
                 input
             })
             .collect::<Vec<_>>();
+        // 补全浮层透明度滑块常驻：范围与偏好一致（40%~100%），拖动即提交并落库。
+        let completion_opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(COMPLETION_OPACITY_MIN * 100.0)
+                .max(COMPLETION_OPACITY_MAX * 100.0)
+                .step(COMPLETION_OPACITY_STEP * 100.0)
+                .default_value(terminal.completion_opacity * 100.0)
+        });
+        cx.subscribe(
+            &completion_opacity_slider,
+            |this, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(SliderValue::Single(percent))
+                | SliderEvent::Release(SliderValue::Single(percent)) = event
+                {
+                    this.set_completion_opacity(*percent / 100.0, cx);
+                }
+            },
+        )
+        .detach();
         // 镜像前缀输入框同样常驻：多行编辑，回车换行；保存由「设置 → 更新」的按钮显式触发。
         // 库内偏好晚到时只在打开设置时回填，且不会覆盖尚未保存的输入。
         let update_mirror_input = cx.new(|cx| {
@@ -612,6 +636,7 @@ impl RuTermApp {
             terminal,
             shortcuts,
             custom_color_inputs,
+            completion_opacity_slider,
             session_prefs,
             forward_prefs,
             macros,
@@ -636,6 +661,7 @@ impl RuTermApp {
             typed_line: Some(String::new()),
             completion: None,
             completion_cache: None,
+            completion_dirs: Vec::new(),
             split_state,
             view_split: None,
             focus_handle: cx.focus_handle(),

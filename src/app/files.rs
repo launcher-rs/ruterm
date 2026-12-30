@@ -2258,6 +2258,7 @@ impl RuTermApp {
                 Ok(()) => {
                     this.status = format!("已删除 {name}").into();
                     this.file_error_clear(tab_id);
+                    this.invalidate_completion_dirs(Some(tab_id));
                     let path = this
                         .tabs
                         .iter()

@@ -280,6 +280,13 @@ impl RuTermApp {
         }
     }
 
+    /// 补全浮层背景透明度：改动立即生效并随终端偏好落库。
+    pub(super) fn set_completion_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let mut prefs = self.terminal.clone();
+        prefs.completion_opacity = opacity;
+        self.set_terminal_prefs(prefs, cx);
+    }
+
     /// 开关 shell 目录上报：只影响之后建立的 SSH 会话（已连上的不追溯）。
     pub(super) fn set_shell_integration(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let mut prefs = self.terminal.clone();
@@ -334,6 +341,16 @@ impl RuTermApp {
                 }
             });
         }
+    }
+
+    /// 打开设置前把持久化的补全透明度回填到滑块（库内偏好可能晚到，避免滑块停在旧值）。
+    pub(super) fn sync_completion_opacity_slider(&self, window: &mut Window, cx: &mut App) {
+        let percent = (self.terminal.completion_opacity * 100.0).round();
+        self.completion_opacity_slider.update(cx, |slider, cx| {
+            if (slider.value().end() - percent).abs() > 0.01 {
+                slider.set_value(percent, window, cx);
+            }
+        });
     }
 
     /// 可选的终端配色方案名（`ThemeManager` 预设，已按名排序）。

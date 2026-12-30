@@ -1285,5 +1285,7 @@
  "定位到终端当前目录（{source}）：{path}": "Reveal the terminal current directory ({source}): {path}",
  "跟随终端目录（关闭）": "Follow terminal directory (off)",
  "跟随终端：开（{source}）· {path}": "Following the terminal: on ({source}) · {path}",
- "命令行猜测，Tab 补全 / 脚本 cd 可能漏跟": "Guessed from typed commands; Tab completion or scripted cd may be missed"
+ "命令行猜测，Tab 补全 / 脚本 cd 可能漏跟": "Guessed from typed commands; Tab completion or scripted cd may be missed",
+ "补全浮层透明度": "Completion popup opacity",
+ "数值越小越透明，可透出终端内容；选中候选用主题强调色高亮。": "Lower values make the popup more transparent so terminal content shows through; the selected item is highlighted with the theme accent color."
 }

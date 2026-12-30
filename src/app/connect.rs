@@ -841,6 +841,9 @@ impl RuTermApp {
                         this.active_tab == Some(id),
                         tab.files.path.as_deref() != Some(path.as_str())
                     );
+                    if changed {
+                        this.invalidate_completion_dirs(Some(id));
+                    }
                     if should_follow {
                         log::debug!("[cwd_events] 触发跟随，加载: {}", path);
                         this.load_files(id, Some(path), cx);

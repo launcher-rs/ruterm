@@ -72,6 +72,8 @@ impl RuTermApp {
             changed |= self.history.push(&command);
         }
         if changed {
+            // 刚执行完的命令可能新增 / 删除了文件，补全目录快照跟着作废。
+            self.invalidate_completion_dirs(None);
             self.history_clear_confirm = false;
             self.persist_history(cx);
             cx.notify();

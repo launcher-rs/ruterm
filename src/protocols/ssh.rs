@@ -151,7 +151,16 @@ pub struct InjectedEchoMask(Arc<Mutex<EchoMaskState>>);
 #[derive(Default)]
 struct EchoMaskState {
     needle: Option<Vec<u8>>,
+    /// 注入命令执行后 shell 会再打印一次提示符；记下初始提示符的原始字节，
+    /// 连同这行一起抹掉，避免连接后凭空多出一行空提示符。
+    prompt: Option<Vec<u8>>,
+    /// 注入前从下行流里记住的最后一行提示符。
+    last_prompt: Vec<u8>,
+    /// 等待新提示符已积累的字节数，超过窗口就放弃匹配并放行暂存。
+    prompt_wait: usize,
     armed_at: Option<Instant>,
+    /// 回显抹掉的时间，用于给「等新提示符」设一个短时限。
+    matched_at: Option<Instant>,
     /// 跨分片暂存：可能尚未凑齐的回显前缀，也可能是普通输出。
     buf: Vec<u8>,
     /// 已经抹掉过一次完整回显：此后不再暂存前缀，避免把新提示符末尾的空格扣住。
@@ -160,59 +169,280 @@ struct EchoMaskState {
 
 /// 超过这个时间还没等到回显（如远端关闭了 echo），就解除掩码并放行暂存字节。
 const ECHO_MASK_TTL: Duration = Duration::from_secs(5);
+/// 阶段 2 只暂存尾部这一段（足够容纳换行 + OSC 7 + 提示符），更早的输出立刻放行。
+const PROMPT_TAIL_KEEP: usize = 512;
+/// 回显抹掉后等新提示符的最长时间，超时立即放行，避免扣住用户第一次输入。
+const PROMPT_WAIT_TTL: Duration = Duration::from_secs(1);
 
 impl InjectedEchoMask {
-    /// 登记即将写入 PTY 的注入行。
+    /// 记录下行字节最后一个换行之后的提示符；注入前持续调用，注入期间暂停。
+    pub fn remember(&self, data: &[u8]) {
+        let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if st.needle.is_some() {
+            return;
+        }
+        st.last_prompt.extend_from_slice(data);
+        if let Some(pos) = st.last_prompt.iter().rposition(|&b| b == b'\n') {
+            st.last_prompt.drain(..pos + 1);
+        }
+        if st.last_prompt.len() > 256 {
+            let drop = st.last_prompt.len() - 256;
+            st.last_prompt.drain(..drop);
+        }
+    }
+
+    /// 登记即将写入 PTY 的注入行，并自动带上记住的初始提示符。
     pub fn arm(&self, needle: Vec<u8>) {
         let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
         st.needle = Some(needle);
+        st.prompt = (!st.last_prompt.is_empty()).then(|| st.last_prompt.clone());
         st.armed_at = Some(Instant::now());
         st.buf.clear();
         st.matched = false;
+        st.matched_at = None;
+        st.prompt_wait = 0;
     }
 
     /// 主动解除掩码（如注入通道已关闭）。
     pub fn disarm(&self) {
         let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
         st.needle = None;
+        st.prompt = None;
         st.armed_at = None;
+        st.matched_at = None;
         st.buf.clear();
     }
 
-    /// 从下行字节里摘掉注入行回显，其余原样返回。
+    /// 从下行字节里摘掉注入行回显及其触发的新提示符，其余原样返回。
     pub fn strip(&self, data: &[u8]) -> Vec<u8> {
         let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let Some(needle) = st.needle.clone() else {
             return data.to_vec();
         };
         if st.armed_at.is_some_and(|at| at.elapsed() > ECHO_MASK_TTL) {
-            st.needle = None;
-            st.armed_at = None;
-            let mut out = std::mem::take(&mut st.buf);
+            // 这里还没把当前批次放进 buf，放行时要拼上。
+            let mut out = flush_and_disarm(&mut st);
             out.extend_from_slice(data);
             return out;
         }
         if needle.is_empty() {
+            st.needle = None;
+            st.armed_at = None;
             return data.to_vec();
         }
         st.buf.extend_from_slice(data);
         while let Some(pos) = find_subslice(&st.buf, &needle) {
             st.buf.drain(pos..pos + needle.len());
             st.matched = true;
+            st.matched_at.get_or_insert_with(Instant::now);
         }
-        // 匹配完成前只保留可能是注入行前缀的最长后缀，其余立刻放行，避免拖延正常输出。
-        let keep = if st.matched {
-            0
+        // 回显抹掉后，shell 执行钩子会输出 `\r\n` + `__rc` 的 OSC 7 + 新提示符。
+        // OSC 7 要留给扫描器，只抹掉换行与重复的那一次提示符。
+        let mut give_up = false;
+        if st.matched
+            && let Some(prompt) = st.prompt.clone()
+        {
+            st.prompt_wait += data.len();
+            if let Some((nl, p)) = find_prompt_after_newline(&st.buf, &prompt) {
+                let cr = nl
+                    .checked_sub(1)
+                    .filter(|&i| st.buf[i] == b'\r')
+                    .unwrap_or(nl);
+                // 换行、回车、模式切换与重复提示符整段抹掉，只把 OSC 7 放回去。
+                // 残留的 `\r` 会把光标挪回行首，而初始提示符仍在屏上，
+                // 用户一敲键就会从最前面覆盖掉 `lvm@lvm:~$ `。
+                let osc7 = extract_osc7(&st.buf[nl + 1..p]);
+                st.buf.drain(cr..p + prompt.len());
+                st.buf.splice(cr..cr, osc7);
+                st.prompt = None;
+                st.prompt_wait = 0;
+                // 提示符已抹掉，掩码任务完成；立刻解除并放行剩余字节，
+                // 之后用户紧接着敲的第一个字符就能原样显示。
+                st.needle = None;
+                st.armed_at = None;
+                st.matched_at = None;
+                return std::mem::take(&mut st.buf);
+            }
+            // 一旦暂存里出现不属于「换行 + OSC 7 + 提示符前缀」的字节
+            // （典型是用户敲下的第一个字符），立即放行，绝不拖到下一次数据。
+            give_up = !prompt_still_possible(&st.buf, &prompt)
+                || st.prompt_wait > PROMPT_TAIL_KEEP + prompt.len()
+                || st
+                    .matched_at
+                    .is_some_and(|at| at.elapsed() > PROMPT_WAIT_TTL);
+        }
+        if give_up {
+            return flush_and_disarm(&mut st);
+        }
+        // 匹配完成前只保留可能是注入行 / 提示符前缀的最长后缀，其余立刻放行，
+        // 避免拖延正常输出。
+        let keep = if !st.matched {
+            longest_prefix_suffix(&st.buf, &needle)
+        } else if st.prompt.is_some() {
+            // 提示符前还可能夹着换行与 OSC 7，暂存尾部一段到凑齐再匹配，
+            // 免得把 `\r\n` 或 OSC 7 提前放行后认不出新提示符。
+            st.buf.len().min(PROMPT_TAIL_KEEP)
         } else {
-            let max_keep = needle.len().saturating_sub(1).min(st.buf.len());
-            (0..=max_keep)
-                .rev()
-                .find(|&n| st.buf[st.buf.len() - n..].starts_with(&needle[..n]))
-                .unwrap_or(0)
+            0
         };
         let split = st.buf.len() - keep;
         st.buf.drain(..split).collect()
     }
+}
+
+/// 放弃匹配：把暂存（已含当前批次）全部放行并解除掩码，不再扣住后续输入。
+fn flush_and_disarm(st: &mut EchoMaskState) -> Vec<u8> {
+    st.needle = None;
+    st.prompt = None;
+    st.armed_at = None;
+    st.matched_at = None;
+    st.prompt_wait = 0;
+    std::mem::take(&mut st.buf)
+}
+
+/// 找到换行之后、只隔着控制序列（OSC 7 / CSI 模式切换 / 回车等）的提示符位置，
+/// 返回 (换行下标, 提示符下标)。
+fn find_prompt_after_newline(buf: &[u8], prompt: &[u8]) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    while let Some(rel) = find_subslice(&buf[offset..], prompt) {
+        let p = offset + rel;
+        // 往前找最近的换行；换行到提示符之间只允许控制序列，不能有普通文本。
+        let Some(nl) = buf[..p].iter().rposition(|&b| b == b'\n') else {
+            offset = p + 1;
+            continue;
+        };
+        if only_control_sequences(&buf[nl + 1..p]) {
+            return Some((nl, p));
+        }
+        offset = p + 1;
+    }
+    None
+}
+
+/// `bytes` 是否完全由回车/换行与 ANSI 控制序列组成（OSC / CSI / 其它 ESC 序列）。
+/// 注入回车后 bash 会先发 `\x1b[?2004l\r` 再输出 OSC 7 与新提示符，
+/// 不能只认 OSC 7，否则会把模式切换序列误当成用户输入。
+fn only_control_sequences(bytes: &[u8]) -> bool {
+    matches!(skip_controls(bytes), Some(rest) if rest.is_empty())
+}
+
+/// 跳过 `rest` 开头的回车/换行与完整 ANSI 控制序列，返回剩余部分。
+/// 返回 `None` 表示控制序列被分片截断、尚未收齐，需要继续等待。
+fn skip_controls(mut rest: &[u8]) -> Option<&[u8]> {
+    loop {
+        let Some(&first) = rest.first() else {
+            return Some(rest);
+        };
+        if first == b'\r' || first == b'\n' {
+            rest = &rest[1..];
+            continue;
+        }
+        if first != 0x1b {
+            return Some(rest);
+        }
+        let after_esc = &rest[1..];
+        let Some(&kind) = after_esc.first() else {
+            return None;
+        };
+        match kind {
+            b']' => {
+                // OSC：到 BEL 或 ST（ESC \）结束。
+                let body = &after_esc[1..];
+                let end = body
+                    .iter()
+                    .position(|&b| b == 0x07)
+                    .map(|i| i + 1)
+                    .or_else(|| body.windows(2).position(|w| w == b"\x1b\\").map(|i| i + 2));
+                let Some(end) = end else {
+                    return None;
+                };
+                rest = &body[end..];
+            }
+            b'[' => {
+                // CSI：参数字节 0x30..=0x3f，中间字节 0x20..=0x2f，终止字节 0x40..=0x7e。
+                let mut i = 1;
+                loop {
+                    let Some(&c) = after_esc.get(i) else {
+                        return None;
+                    };
+                    if (0x20..=0x3f).contains(&c) {
+                        i += 1;
+                        continue;
+                    }
+                    if (0x40..=0x7e).contains(&c) {
+                        rest = &after_esc[i + 1..];
+                        break;
+                    }
+                    return Some(rest);
+                }
+            }
+            _ => {
+                // 其它 ESC 序列：若干中间字节后跟一个终止字节。
+                let mut i = 1;
+                while after_esc.get(i).is_some_and(|c| (0x20..=0x2f).contains(c)) {
+                    i += 1;
+                }
+                if i >= after_esc.len() {
+                    return None;
+                }
+                rest = &after_esc[i + 1..];
+            }
+        }
+    }
+}
+
+/// 从控制序列残片里只挑出 OSC 7（工作目录上报），其余一律丢弃。
+/// 目录扫描器依赖这些字节；换行、回车、模式切换若留在输出里，
+/// 会把光标挪回行首或改掉终端模式，导致刚连上时一敲键就覆盖提示符。
+fn extract_osc7(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while let Some(pos) = find_subslice(rest, OSC7_PREFIX) {
+        let body = &rest[pos + OSC7_PREFIX.len()..];
+        let end = body
+            .iter()
+            .position(|&b| b == 0x07)
+            .map(|i| i + 1)
+            .or_else(|| body.windows(2).position(|w| w == b"\x1b\\").map(|i| i + 2));
+        let Some(end) = end else {
+            break;
+        };
+        out.extend_from_slice(&rest[pos..pos + OSC7_PREFIX.len() + end]);
+        rest = &body[end..];
+    }
+    out
+}
+
+/// 暂存内容是否还可能是「换行 + 控制序列 + 新提示符」的前缀。
+/// 一旦出现用户的按键回显等普通文本，就立刻放弃等待并放行，
+/// 否则刚连上 SSH 敲下的第一个字符会被扣在缓冲区里，要点一下鼠标才冒出来。
+fn prompt_still_possible(buf: &[u8], prompt: &[u8]) -> bool {
+    // 与 `find_prompt_after_newline` 对齐：只看最后一个换行之后的尾部，
+    // 前面的初始提示符 / 回显残余不参与判断，避免误判成用户输入而过早放行。
+    let Some(nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        return true;
+    };
+    let Some(rest) = skip_controls(&buf[nl + 1..]) else {
+        return true;
+    };
+    if rest.is_empty() || prompt.starts_with(rest) {
+        return true;
+    }
+    // 新提示符前的控制序列已被跳过时，拿提示符的可见文本部分继续比对前缀
+    // （记录下来的提示符本身带 `\x1b[?2004h` / 标题 OSC / 配色序列）。
+    match skip_controls(prompt) {
+        Some(visible) => visible.starts_with(rest),
+        None => true,
+    }
+}
+
+/// `buf` 末尾与 `needle` 前缀重合的最长长度（跨分片匹配用）。
+fn longest_prefix_suffix(buf: &[u8], needle: &[u8]) -> usize {
+    let max_keep = needle.len().saturating_sub(1).min(buf.len());
+    (0..=max_keep)
+        .rev()
+        .find(|&n| buf[buf.len() - n..].starts_with(&needle[..n]))
+        .unwrap_or(0)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -623,8 +853,10 @@ impl client::Handler for SshTerminalHandler {
         if self.terminal.registered() && !self.terminal.is(channel) {
             return Ok(());
         }
-        // 先抹掉注入命令的回显，再扫描 OSC 7（shell 工作目录上报），
+        // 未注入时记住最后的提示符，供注入后抹掉 shell 新打印的那一行；
+        // 再抹掉注入命令的回显，扫描 OSC 7（shell 工作目录上报），
         // 最后决定是否转交 zmodem / 终端。
+        self.echo_mask.remember(data);
         let data = self.echo_mask.strip(data);
         if data.is_empty() {
             return Ok(());
@@ -755,6 +987,118 @@ mod tests {
             mask.strip(b"ls: cannot access 'a': No such file\r\n"),
             b"ls: cannot access 'a': No such file\r\n"
         );
+    }
+
+    #[test]
+    fn echo_mask_strips_injected_command_and_new_prompt() {
+        let mask = InjectedEchoMask::default();
+        // 注入前 motd 之后打印的初始提示符。
+        let mut motd = b"Last login: ...\r\n".to_vec();
+        motd.extend_from_slice(PROMPT);
+        mask.remember(&motd);
+        mask.arm(NEEDLE.to_vec());
+        let osc7 = b"\x1b]7;file://lvm/home/lvm\x07";
+        let mut echoed = PROMPT.to_vec();
+        echoed.extend_from_slice(NEEDLE);
+        echoed.extend_from_slice(b"\r\n");
+        echoed.extend_from_slice(osc7);
+        echoed.extend_from_slice(PROMPT);
+
+        let mut out = Vec::new();
+        for chunk in echoed.chunks(7) {
+            out.extend_from_slice(&mask.strip(chunk));
+        }
+        // 只保留初始提示符与 OSC 7（给目录扫描器），不再多出换行与第二行提示符。
+        let mut want = PROMPT.to_vec();
+        want.extend_from_slice(osc7);
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn echo_mask_keeps_output_when_prompt_is_dynamic() {
+        let mask = InjectedEchoMask::default();
+        mask.remember(PROMPT);
+        mask.arm(NEEDLE.to_vec());
+        let mut echoed = PROMPT.to_vec();
+        echoed.extend_from_slice(NEEDLE);
+        echoed.extend_from_slice(b"\r\n[12:00] lvm@lvm:~$ ");
+        echoed.extend_from_slice(&vec![b'x'; 600]);
+        let mut out = Vec::new();
+        for chunk in echoed.chunks(7) {
+            out.extend_from_slice(&mask.strip(chunk));
+        }
+        // 提示符内容变了就匹配不上，后续输出会推动暂存的字节原样放行，绝不吞掉。
+        let mut want = PROMPT.to_vec();
+        want.extend_from_slice(b"\r\n[12:00] lvm@lvm:~$ ");
+        want.extend_from_slice(&vec![b'x'; 600]);
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn echo_mask_releases_first_typed_input_immediately() {
+        let mask = InjectedEchoMask::default();
+        mask.remember(PROMPT);
+        mask.arm(NEEDLE.to_vec());
+        // 注入回显抹掉后，shell 还没打印新提示符，用户已敲下第一个字符。
+        let mut echoed = PROMPT.to_vec();
+        echoed.extend_from_slice(NEEDLE);
+        echoed.extend_from_slice(b"\r\n");
+        let mut out = Vec::new();
+        for chunk in echoed.chunks(5) {
+            out.extend_from_slice(&mask.strip(chunk));
+        }
+        assert_eq!(out, PROMPT.to_vec());
+        // `d` 必须与暂存的换行一起立即放行，不能攒到下一次数据或点击才冒出来。
+        assert_eq!(mask.strip(b"d"), b"\r\nd".to_vec());
+        assert_eq!(mask.strip(b"ir\r\n"), b"ir\r\n".to_vec());
+    }
+
+    #[test]
+    fn echo_mask_strips_prompt_with_echo_residue_then_passes_first_key() {
+        let mask = InjectedEchoMask::default();
+        mask.remember(PROMPT);
+        mask.arm(NEEDLE.to_vec());
+        let osc7 = b"\x1b]7;file://lvm/home/lvm\x07";
+        // 回显残余（初始提示符）留在换行之前，不能让尾部判断误判。
+        let mut echoed = PROMPT.to_vec();
+        echoed.extend_from_slice(NEEDLE);
+        echoed.extend_from_slice(b"\r\n");
+        echoed.extend_from_slice(osc7);
+        echoed.extend_from_slice(PROMPT);
+        let mut out = Vec::new();
+        for chunk in echoed.chunks(6) {
+            out.extend_from_slice(&mask.strip(chunk));
+        }
+        let mut want = PROMPT.to_vec();
+        want.extend_from_slice(osc7);
+        assert_eq!(out, want);
+        // 提示符抹掉后，紧接着敲的第一个字符原样透传。
+        assert_eq!(mask.strip(b"d"), b"d".to_vec());
+    }
+
+    #[test]
+    fn echo_mask_handles_bash_bracketed_paste_sequence_before_prompt() {
+        // 真实 bash 序列：注入回车回显后先发 `\n\x1b[?2004l\r` 关闭 bracketed paste，
+        // 再输出 OSC 7 与带标题/配色的新提示符。
+        let prompt: &[u8] =
+            b"\x1b[?2004h\x1b]0;lvm@lvm: ~\x07\x1b[01;32mlvm@lvm\x1b[00m:\x1b[01;34m~\x1b[00m$ ";
+        let mask = InjectedEchoMask::default();
+        mask.remember(prompt);
+        mask.arm(NEEDLE.to_vec());
+        let osc7 = b"\x1b]7;file://lvm/home/lvm\x07";
+        let mut echoed = NEEDLE.to_vec();
+        echoed.extend_from_slice(b"\n\x1b[?2004l\r");
+        echoed.extend_from_slice(osc7);
+        echoed.extend_from_slice(prompt);
+        let mut out = Vec::new();
+        for chunk in echoed.chunks(5) {
+            out.extend_from_slice(&mask.strip(chunk));
+        }
+        // 换行、模式切换与重复提示符被整段抹掉，只保留 OSC 7（给目录扫描器）；
+        // 不能留下 `\x1b[?2004l\r` 里的回车，否则光标会跳到行首覆盖提示符。
+        assert_eq!(out, osc7.to_vec());
+        assert!(!out.contains(&b'\r'));
+        assert_eq!(mask.strip(b"d"), b"d".to_vec());
     }
 
     #[test]

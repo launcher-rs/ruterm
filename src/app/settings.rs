@@ -7,7 +7,7 @@ use rgpui::prelude::*;
 use rgpui::{
     AnyElement, Button, ButtonVariants, Checkbox, Context, Entity, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Point, ScrollHandle, ScrollableElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, h_flex, px, v_flex,
+    Slider, StatefulInteractiveElement, Styled, Window, div, h_flex, px, v_flex,
 };
 
 use crate::OpenSettings;
@@ -102,8 +102,9 @@ impl RuTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 库内偏好可能在上次打开之后才到达，先把自定义色与镜像前缀回填到输入框。
+        // 库内偏好可能在上次打开之后才到达，先把自定义色、透明度滑块与镜像前缀回填。
         self.sync_custom_color_inputs(window, cx);
+        self.sync_completion_opacity_slider(window, cx);
         self.sync_update_mirror_input(window, cx);
         self.sync_network_inputs(window, cx);
         if let Some(state) = self.settings.as_mut() {
@@ -778,6 +779,43 @@ impl RuTermApp {
                     .text_xs()
                     .text_color(pal.muted)
                     .child(tr!(cx, "输入命令时自动弹出片段候选：↑↓ 选择、Tab 补全；未选候选时回车执行输入内容，选中候选后回车确认；补全只替换正在输入的那个词。关闭后按键完全交给 shell。")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(104.0))
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(pal.muted)
+                            .child(tr!(cx, "补全浮层透明度")),
+                    )
+                    .child(
+                        Slider::new(&self.completion_opacity_slider)
+                            .horizontal()
+                            .w(px(180.0))
+                            .h(px(20.0))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .w(px(40.0))
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(pal.accent)
+                            .child(format!(
+                                "{}%",
+                                (self.terminal.completion_opacity * 100.0).round() as i32
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(tr!(cx, "数值越小越透明，可透出终端内容；选中候选用主题强调色高亮。")),
             )
             .child({
                 let entity = cx.entity();

@@ -14,7 +14,8 @@ use rgpui::{
 use rgpui_term::TerminalContent;
 
 use crate::completion::{
-    CompletionItem, CompletionKind, complete, echo_lagging, last_token, merged_command,
+    CompletionItem, CompletionKind, MAX_MATCHES, complete, default_completion_slot, echo_lagging,
+    filter_history_paths, is_path_argument, last_token, merged_command, path_items,
 };
 use crate::snippet_presets::presets_for;
 use crate::tr;
@@ -29,6 +30,20 @@ pub(super) struct CompletionState {
     /// 当前候选（已经按匹配度排好）。
     pub(super) items: Vec<CompletionItem>,
     pub(super) selected: Option<usize>,
+}
+
+/// 补全用的远端目录快照（按标签保存）：只记当前 cwd 的条目名与类型，
+/// 用来判断历史命令里的文件名是否还存在，并列出真实文件候选。
+pub(super) struct CompletionDirSnapshot {
+    pub(super) tab_id: usize,
+    /// 请求时的 cwd（作为缓存键）。
+    pub(super) cwd: String,
+    /// 目录条目（名称, 是否目录）；加载成功才填充。
+    pub(super) entries: Vec<(String, bool)>,
+    /// 请求序号，防止旧回包覆盖新目录。
+    pub(super) seq: u64,
+    /// 是否已有有效结果；false 且同 cwd 已发请求表示正在等待。
+    pub(super) loaded: bool,
 }
 
 /// 浮层宽度与单行高度（像素）：命令通常比名称长，给宽一点。
@@ -116,9 +131,11 @@ impl RuTermApp {
                     return;
                 }
                 "tab" => {
-                    // Tab 是明确的补全动作；没有手动选中项时采用排序第一项。
-                    self.accept_completion(true, cx);
-                    cx.stop_propagation();
+                    // Tab 是明确的补全动作；没手动选中时只取第一个安全候选，
+                    // 全是历史整行就把 Tab 交回 shell，绝不补出旧参数。
+                    if self.accept_completion(true, cx) {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 "enter" => {
@@ -154,9 +171,14 @@ impl RuTermApp {
             || stroke.modifiers.platform
             || stroke.modifiers.function;
         match key {
-            "enter" => self.typed_line = Some(String::new()),
+            "enter" => {
+                // 命令执行后远端目录内容可能已变，下一条命令的补全要重列目录。
+                self.invalidate_completion_dirs(self.active_tab);
+                self.typed_line = Some(String::new());
+            }
             // Ctrl+C / Ctrl+U 都意味着新的一行，从行首重新累计。
             "c" | "u" if stroke.modifiers.control => {
+                self.invalidate_completion_dirs(self.active_tab);
                 self.typed_line = Some(String::new());
             }
             "backspace" => {
@@ -224,6 +246,108 @@ impl RuTermApp {
         items
     }
 
+    /// 命令执行 / 换目录后目录内容可能已变，作废补全用的目录快照；
+    /// `tab_id` 为 None 时清空全部标签（历史是全局的，任一标签的命令都可能改目录）。
+    pub(super) fn invalidate_completion_dirs(&mut self, tab_id: Option<usize>) {
+        match tab_id {
+            Some(id) => self.completion_dirs.retain(|snap| snap.tab_id != id),
+            None => self.completion_dirs.clear(),
+        }
+    }
+
+    /// 取当前标签 cwd 的目录快照；没有或 cwd 变了就发一次 FsList，
+    /// 回包后按真实文件重算候选。SFTP 不可用时返回 None，让 Tab 交回 shell。
+    fn ensure_completion_dir(
+        &mut self,
+        tab_id: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<(String, bool)>> {
+        let (cwd, sender) = {
+            let tab = self.tabs.iter().find(|tab| tab.id == tab_id)?;
+            if tab.ended {
+                return None;
+            }
+            (tab.terminal_cwd.clone()?, tab.commands.clone()?)
+        };
+        if let Some(snap) = self
+            .completion_dirs
+            .iter()
+            .find(|snap| snap.tab_id == tab_id && snap.cwd == cwd)
+        {
+            return snap.loaded.then(|| snap.entries.clone());
+        }
+        let seq = self
+            .completion_dirs
+            .iter()
+            .find(|snap| snap.tab_id == tab_id)
+            .map(|snap| snap.seq.wrapping_add(1))
+            .unwrap_or(1);
+        if let Some(snap) = self
+            .completion_dirs
+            .iter_mut()
+            .find(|snap| snap.tab_id == tab_id)
+        {
+            snap.cwd = cwd.clone();
+            snap.entries.clear();
+            snap.loaded = false;
+            snap.seq = seq;
+        } else {
+            self.completion_dirs.push(CompletionDirSnapshot {
+                tab_id,
+                cwd: cwd.clone(),
+                entries: Vec::new(),
+                seq,
+                loaded: false,
+            });
+        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if sender
+            .send(crate::session::SessionCommand::FsList {
+                path: Some(cwd.clone()),
+                reply,
+            })
+            .is_err()
+        {
+            self.completion_dirs.retain(|snap| snap.tab_id != tab_id);
+            return None;
+        }
+        cx.spawn(async move |this, cx| {
+            let outcome = match rx.await {
+                Ok(result) => result,
+                Err(_) => return,
+            };
+            let _ = this.update(cx, |this, cx| {
+                let Some(snap) = this
+                    .completion_dirs
+                    .iter_mut()
+                    .find(|snap| snap.tab_id == tab_id && snap.seq == seq)
+                else {
+                    return;
+                };
+                match outcome {
+                    Ok(listing) => {
+                        snap.entries = listing
+                            .entries
+                            .into_iter()
+                            .map(|entry| (entry.name, entry.is_dir))
+                            .collect();
+                        snap.loaded = true;
+                    }
+                    Err(error) => {
+                        log::debug!("补全目录列表失败: {error}");
+                        this.completion_dirs.retain(|snap| snap.tab_id != tab_id);
+                    }
+                }
+                // 目录快照刚到，若此刻还在同一标签敲这一行就重算候选。
+                if this.active_tab == Some(tab_id) {
+                    this.refresh_completion(cx);
+                }
+            });
+        })
+        .detach();
+        None
+    }
+
     /// 重新算候选；命令位词太短、参数位接不上前文、命令还在跑时都会收起浮层。
     fn refresh_completion(&mut self, cx: &mut Context<Self>) {
         let Some(line) = self.typed_line.clone() else {
@@ -248,7 +372,27 @@ impl RuTermApp {
             return;
         }
         let items = self.completion_items(cx);
+        // 参数位的文件名按远端当前目录核实：真实文件排最前，历史里指向已删除
+        // 文件的续写直接剔除；没有目录快照时也不拿旧历史抢 shell 的路径补全。
+        let dir_entries = if is_path_argument(&before, &token) {
+            self.ensure_completion_dir(tab_id, cx)
+        } else {
+            None
+        };
+        let names = dir_entries.as_ref().map(|entries| {
+            entries
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<std::collections::HashSet<String>>()
+        });
         let hits = complete(&items, &token, &before);
+        let mut hits = filter_history_paths(hits, &before, names.as_ref());
+        if let Some(entries) = dir_entries.as_ref() {
+            let mut files = path_items(entries, &token);
+            files.append(&mut hits);
+            hits = files;
+            hits.truncate(MAX_MATCHES);
+        }
         if hits.is_empty() {
             self.close_completion(cx);
             return;
@@ -292,20 +436,26 @@ impl RuTermApp {
     }
 
     /// 接受选中项：退掉正在输入的词，换成完整命令，不追加回车。
-    fn accept_completion(&mut self, use_first_if_unselected: bool, cx: &mut Context<Self>) {
+    /// 返回是否真的采用了候选；false 时调用方应把 Tab 交回 shell。
+    fn accept_completion(&mut self, use_first_if_unselected: bool, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.completion.take() else {
-            return;
+            return false;
         };
-        let selected = state
-            .selected
-            .or_else(|| use_first_if_unselected.then_some(0));
+        // 历史整行候选带着「执行当时的参数」，换目录后往往已不适用；
+        // 没用方向键明确选中时，Tab 只采用真实文件 / 片段 / 内置 / 选项，
+        // 全是历史就交回 shell 自己的补全，绝不把旧参数塞进命令行。
+        let selected = if use_first_if_unselected {
+            default_completion_slot(&state.items, state.selected)
+        } else {
+            state.selected.filter(|slot| *slot < state.items.len())
+        };
         let Some(item) = selected.and_then(|slot| state.items.get(slot)).cloned() else {
             cx.notify();
-            return;
+            return false;
         };
         let Some(view) = self.active_terminal_view() else {
             cx.notify();
-            return;
+            return false;
         };
         let terminal = view.read(cx).terminal().clone();
         // 只信终端网格：光标前的字符确实等于记录的词时才替换，避免光标
@@ -354,9 +504,15 @@ impl RuTermApp {
         };
         let Some(prefix) = prefix else {
             cx.notify();
-            return;
+            return false;
         };
         let merged = merged_command(&prefix, &item.command);
+        // 补全结果和当前词一模一样（如 `dir` 命中 command 就是 `dir` 的片段）：
+        // 不吞掉 Tab，交回 shell 按自己的规则补，免得按了 Tab 像没反应。
+        if merged.chars().eq(token.iter().copied()) {
+            cx.notify();
+            return false;
+        }
         let mut bytes = vec![0x7f; token.len()];
         bytes.extend_from_slice(merged.as_bytes());
         terminal.update(cx, |terminal, _| terminal.input(bytes));
@@ -370,6 +526,7 @@ impl RuTermApp {
         ));
         self.status = crate::i18n::translate(cx, "已补全：{name}", &[("name", &item.name)]);
         cx.notify();
+        true
     }
 
     fn pick_completion(&mut self, slot: usize, cx: &mut Context<Self>) {
@@ -430,12 +587,12 @@ impl RuTermApp {
             // 选项候选补的就是它自己，第二列改放它来自哪条命令，免得两列重复；
             // 历史候选的名称就是整条命令，第二列再放一遍只是占地方。
             let detail = match item.kind {
-                CompletionKind::Flag => item.note.as_str(),
+                CompletionKind::Flag | CompletionKind::Path => item.note.as_str(),
                 CompletionKind::History => "",
                 _ => item.command.as_str(),
             };
             let badge = match item.kind {
-                CompletionKind::Snippet => "",
+                CompletionKind::Snippet | CompletionKind::Path => "",
                 CompletionKind::Command => "内置",
                 CompletionKind::Flag => "选项",
                 CompletionKind::History => "历史",
@@ -450,7 +607,14 @@ impl RuTermApp {
                     .py(px(3.0))
                     .rounded(px(4.0))
                     .cursor_pointer()
-                    .when(selected, |this| this.bg(pal.card_hover))
+                    // 选中行用主题强调色浅底 + 左侧强调条，在半透明浮层上依然醒目；
+                    // 左边距相应减 2px，选中时文字不会左右跳动。
+                    .when(selected, |this| {
+                        this.bg(pal.accent.opacity(0.20))
+                            .pl(px(6.0))
+                            .border_l_2()
+                            .border_color(pal.accent)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| this.pick_completion(slot, cx)),
@@ -500,7 +664,7 @@ impl RuTermApp {
             .w(px(POPUP_WIDTH))
             .p_1()
             .rounded(px(6.0))
-            .bg(pal.card_bg)
+            .bg(pal.card_bg.opacity(self.terminal.completion_opacity))
             .shadow_md()
             .border_1()
             .border_color(pal.border)

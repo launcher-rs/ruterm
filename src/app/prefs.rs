@@ -228,6 +228,11 @@ pub(super) const LINE_HEIGHT_MIN: f32 = 1.0;
 pub(super) const LINE_HEIGHT_MAX: f32 = 2.0;
 pub(super) const LINE_HEIGHT_STEP: f32 = 0.1;
 pub(super) const LINE_HEIGHT_DEFAULT: f32 = 1.2;
+/// 补全浮层背景透明度：下限保证候选文字可读，100% 为完全不透明。
+pub(super) const COMPLETION_OPACITY_MIN: f32 = 0.40;
+pub(super) const COMPLETION_OPACITY_MAX: f32 = 1.00;
+pub(super) const COMPLETION_OPACITY_STEP: f32 = 0.05;
+pub(super) const COMPLETION_OPACITY_DEFAULT: f32 = 0.80;
 /// 配色方案默认值，与 rgpui-term `ThemeManager` 的初始主题一致。
 pub(super) const TERMINAL_THEME_DEFAULT: &str = "One Dark";
 /// 自定义配色在 `ThemeManager` 里注册的名字，也是 `TerminalPrefs::theme` 的一个取值。
@@ -382,6 +387,9 @@ pub struct TerminalPrefs {
     /// 输入命令时自动弹出片段候选（Tab / Enter 补全）。
     #[serde(default = "inline_completion_default")]
     pub inline_completion: bool,
+    /// 补全浮层背景透明度（0.40 ~ 1.00）。
+    #[serde(default = "default_completion_opacity")]
+    pub completion_opacity: f32,
     /// 向远端 shell 注入 OSC 7 目录上报（文件面板「跟随 / 定位」的来源）。
     #[serde(default = "shell_integration_default")]
     pub shell_integration: bool,
@@ -396,6 +404,10 @@ pub(super) fn shell_integration_default() -> bool {
 
 pub(super) fn inline_completion_default() -> bool {
     true
+}
+
+pub(super) fn default_completion_opacity() -> f32 {
+    COMPLETION_OPACITY_DEFAULT
 }
 
 pub(super) fn default_font_size() -> f32 {
@@ -418,6 +430,7 @@ impl Default for TerminalPrefs {
             theme: TERMINAL_THEME_DEFAULT.to_string(),
             custom: TerminalColors::default(),
             inline_completion: true,
+            completion_opacity: COMPLETION_OPACITY_DEFAULT,
             shell_integration: false,
             shell_integration_configured: true,
         }
@@ -429,6 +442,12 @@ impl TerminalPrefs {
     pub(super) fn clamp(&mut self) {
         self.font_size = self.font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX).round();
         self.line_height = self.line_height.clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX);
+        self.completion_opacity = (self
+            .completion_opacity
+            .clamp(COMPLETION_OPACITY_MIN, COMPLETION_OPACITY_MAX)
+            / COMPLETION_OPACITY_STEP)
+            .round()
+            * COMPLETION_OPACITY_STEP;
         if self.theme.is_empty() {
             self.theme = TERMINAL_THEME_DEFAULT.to_string();
         }
@@ -1414,7 +1433,8 @@ fn recent_rank(id: i64, recent: &[i64]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_RECONNECT_MAX, CONNECT_TIMEOUT_DEFAULT, CONNECT_TIMEOUT_MAX, CONNECT_TIMEOUT_MIN,
+        AUTO_RECONNECT_MAX, COMPLETION_OPACITY_DEFAULT, COMPLETION_OPACITY_MAX,
+        COMPLETION_OPACITY_MIN, CONNECT_TIMEOUT_DEFAULT, CONNECT_TIMEOUT_MAX, CONNECT_TIMEOUT_MIN,
         CUSTOM_ANSI_BASE, CUSTOM_BRIGHT_BASE, CUSTOM_DEFAULT_ANSI, CUSTOM_DEFAULT_BRIGHT,
         FONT_SIZE_MAX, FONT_SIZE_MIN, ForwardPrefs, HostExtrasPrefs, JumpPrefs, LINE_HEIGHT_MAX,
         LINE_HEIGHT_MIN, LocalShellPrefs, MachinePrefs, ProtocolPrefs, SavedForward, SessionPrefs,
@@ -1989,6 +2009,7 @@ mod tests {
         prefs.nudge_line_height(2);
         prefs.theme = "Dracula".into();
         prefs.inline_completion = false;
+        prefs.completion_opacity = 0.65;
         prefs.shell_integration = false;
         prefs
             .custom
@@ -1999,6 +2020,7 @@ mod tests {
         assert_eq!(restored.theme, "Dracula");
         assert_eq!(restored.custom, prefs.custom);
         assert!(!restored.inline_completion);
+        assert!((restored.completion_opacity - 0.65).abs() < 1e-3);
         assert!(!restored.shell_integration);
         // 老配置的 shell_integration=true 是旧版默认值，不代表用户明确选择，
         // 迁移时必须关掉；新版默认也关闭，只有用户在设置里明确勾选才启用。
@@ -2111,6 +2133,16 @@ mod tests {
             TerminalPrefs::from_json(r#"{"font_size":"大","line_height":[]}"#),
             TerminalPrefs::default()
         );
+
+        // 补全浮层透明度夹回 40%~100%，并对齐 5% 档位；老配置默认 80%。
+        let opaque = TerminalPrefs::from_json(r#"{"completion_opacity":3.0}"#);
+        assert!((opaque.completion_opacity - COMPLETION_OPACITY_MAX).abs() < 1e-3);
+        let invisible = TerminalPrefs::from_json(r#"{"completion_opacity":-0.5}"#);
+        assert!((invisible.completion_opacity - COMPLETION_OPACITY_MIN).abs() < 1e-3);
+        let stepped = TerminalPrefs::from_json(r#"{"completion_opacity":0.73}"#);
+        assert!((stepped.completion_opacity - 0.75).abs() < 1e-3);
+        let legacy = TerminalPrefs::from_json(r#"{"font_size":16.0}"#);
+        assert!((legacy.completion_opacity - COMPLETION_OPACITY_DEFAULT).abs() < 1e-3);
     }
 
     #[test]

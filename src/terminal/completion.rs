@@ -14,6 +14,8 @@ pub enum CompletionKind {
     Flag,
     /// 这条会话以外也记下来的历史命令行。
     History,
+    /// 当前远端目录里真实存在的文件 / 目录。
+    Path,
 }
 
 /// 参与补全的一条候选：自己的片段、内置命令、命令里用过的选项，或历史命令行。
@@ -244,29 +246,140 @@ fn flag_options(items: &[CompletionItem], token: &str, segment: &[&str]) -> Vec<
 /// 续写与选项，参数填的是路径 / 包名之类的东西，命中不了就完全不弹（Tab 交回
 /// shell 自己的补全）。
 ///
-/// 候选池里除了片段和内置命令还有历史命令行：命中同样的词时，最近用过的排最前。
+/// 候选池里除了片段和内置命令还有历史命令行：历史整行带着执行时的参数，
+/// 换目录后往往已不适用，排在安全候选之后，只在用户明确选中时才复用。
 pub fn complete(items: &[CompletionItem], token: &str, before_token: &str) -> Vec<CompletionItem> {
     let token = token.trim();
     let segment = segment_words(before_token);
     let slots = match token_slot(before_token) {
-        TokenSlot::Command => recent_first(fuzzy_matches(items, token), items),
+        TokenSlot::Command => history_last(fuzzy_matches(items, token), items),
         TokenSlot::Argument if token.starts_with('-') => {
             return flag_options(items, token, &segment);
         }
-        TokenSlot::Argument => recent_first(continuations(items, token, &segment), items),
+        TokenSlot::Argument => history_last(continuations(items, token, &segment), items),
     };
     slots.into_iter().map(|slot| items[slot].clone()).collect()
 }
 
-/// 历史候选提到最前：最近用过的写法往往就是这次要敲的，剩下的候选保持匹配度顺序。
+/// Tab 未用方向键明确选中时采用的候选下标：跳过历史整行（带着执行时的旧参数），
+/// 全是历史时返回 None，调用方应把 Tab 交回 shell 自己的补全。
+pub fn default_completion_slot(items: &[CompletionItem], selected: Option<usize>) -> Option<usize> {
+    if let Some(slot) = selected {
+        return (slot < items.len()).then_some(slot);
+    }
+    items
+        .iter()
+        .position(|item| item.kind != CompletionKind::History)
+}
+
+/// 候选命令接在 `segment` 之后的那个词，也就是参数位正在补的词。
+pub fn next_word_after<'a>(command: &'a str, segment: &[&str]) -> Option<&'a str> {
+    let aligned = aligned_word_count(command, segment)?;
+    command.split_whitespace().nth(aligned)
+}
+
+/// 这个词是不是「当前目录下的裸文件名」形态，需要按目录快照核实存在性。
 ///
-/// 候选池里历史条目本身按新→旧排列，所以组内只按下标排即可。
-fn recent_first(slots: Vec<usize>, items: &[CompletionItem]) -> Vec<usize> {
-    let (mut recent, rest): (Vec<usize>, Vec<usize>) = slots
+/// 只拦含扩展名（`.`）或路径分隔符（`/`）的裸词：选项、`<占位符>`、`$变量`、
+/// 带引号的文本、通配符（`rumark*`）、URL（`https://…`）都不是简单文件名，
+/// 照旧走历史 / 选项补全，不拿目录清单去否掉它们。
+pub fn path_like_word(word: &str) -> bool {
+    let is_not_plain = word.is_empty()
+        || word.starts_with('-')
+        || word.starts_with('<')
+        || word.starts_with('$')
+        || word.contains("://")
+        || word.contains(|c: char| {
+            matches!(
+                c,
+                '*' | '?' | '[' | ']' | '\'' | '"' | '`' | ':' | '=' | '@' | '\\' | '|' | ';' | '&'
+            )
+        });
+    !is_not_plain && (word.contains('.') || word.contains('/'))
+}
+
+/// 正在输入的词是否落在参数位、且形态像路径 / 文件名，需要查远端目录。
+pub fn is_path_argument(before_token: &str, token: &str) -> bool {
+    token_slot(before_token) == TokenSlot::Argument && path_like_word(token)
+}
+
+/// 把 `foo` / `./foo` 归一成当前目录里的条目名；多级路径返回 None。
+fn single_segment_name(word: &str) -> Option<&str> {
+    let name = word.strip_prefix("./").unwrap_or(word);
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+/// 历史续写候选里的路径词按当前目录快照校验：不存在就丢掉，没有快照时也丢掉
+/// （让 Tab 交回 shell 的真实路径补全，避免补到已删除的旧文件）。
+///
+/// 片段 / 内置命令里的路径是用户保存的模板，不参与过滤；只有历史命令行会
+/// 记录「当时存在、现在已删」的文件名。
+pub fn filter_history_paths(
+    hits: Vec<CompletionItem>,
+    before_token: &str,
+    names: Option<&std::collections::HashSet<String>>,
+) -> Vec<CompletionItem> {
+    let segment = segment_words(before_token);
+    hits.into_iter()
+        .filter(|item| {
+            if item.kind != CompletionKind::History {
+                return true;
+            }
+            let Some(word) = next_word_after(&item.command, &segment) else {
+                return true;
+            };
+            if !path_like_word(word) {
+                return true;
+            }
+            let Some(names) = names else {
+                return false;
+            };
+            single_segment_name(word).is_some_and(|name| names.contains(name))
+        })
+        .collect()
+}
+
+/// 当前目录的真实条目 → 补全候选，按名称前缀匹配（不区分大小写）。
+///
+/// `entries` 是 (名称, 是否目录)：目录补上 `/` 方便继续敲子路径，第二列显示类型。
+pub fn path_items(entries: &[(String, bool)], token: &str) -> Vec<CompletionItem> {
+    let needle = token.strip_prefix("./").unwrap_or(token).to_lowercase();
+    let mut hits: Vec<CompletionItem> = entries
+        .iter()
+        .filter(|(name, _)| name.to_lowercase().starts_with(&needle))
+        .map(|(name, is_dir)| {
+            CompletionItem::new(
+                name.clone(),
+                if *is_dir {
+                    format!("{name}/")
+                } else {
+                    name.clone()
+                },
+                if *is_dir { "目录" } else { "文件" }.to_string(),
+                CompletionKind::Path,
+            )
+        })
+        .collect();
+    hits.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    hits.truncate(MAX_MATCHES);
+    hits
+}
+
+/// 历史候选排到最后：历史整行记着「执行当时的参数」，换过目录后往往已不适用
+///（如 `~/snap` 下把旧 `dir snap` 补回来），不该排在最前误导 Tab 默认补全。
+/// 用户仍可用 ↑↓ 明确选中复用；历史组内保持新→旧顺序。
+fn history_last(slots: Vec<usize>, items: &[CompletionItem]) -> Vec<usize> {
+    let (mut recent, mut rest): (Vec<usize>, Vec<usize>) = slots
         .into_iter()
         .partition(|slot| items[*slot].kind == CompletionKind::History);
     recent.sort_unstable();
-    recent.into_iter().chain(rest).collect()
+    rest.extend(recent);
+    rest
 }
 
 /// 命令位候选：整库模糊匹配，返回 items 下标（已按匹配度排序）。
@@ -360,8 +473,9 @@ pub fn merged_command(prefix: &str, command: &str) -> String {
 mod tests {
     use super::{
         CompletionItem, CompletionKind, MAX_MATCHES, MAX_NAME_CHARS, MIN_TOKEN_CHARS, TokenSlot,
-        complete, echo_lagging, fuzzy_matches, history_fingerprint, history_items, last_token,
-        merged_command, token_slot,
+        complete, default_completion_slot, echo_lagging, filter_history_paths, fuzzy_matches,
+        history_fingerprint, history_items, last_token, merged_command, next_word_after,
+        path_items, path_like_word, token_slot,
     };
 
     fn item(name: &str, command: &str, note: &str) -> CompletionItem {
@@ -572,20 +686,28 @@ mod tests {
     }
 
     #[test]
-    fn history_lines_rank_newest_first_and_beat_snippets() {
-        let recent_first = [
+    fn history_lines_rank_after_safe_candidates() {
+        let presets = vec![item("Git 状态", "git status --short", "看工作区状态")];
+        let mixed = [
             &history(&["git commit -m '修复登录崩溃'", "git status"])[..],
-            &sample()[..],
+            presets.as_slice(),
         ]
         .concat();
-        let hits = complete(&recent_first, "git", "");
-        assert_eq!(hits[0].kind, CompletionKind::History);
-        assert_eq!(hits[0].command, "git commit -m '修复登录崩溃'");
-        assert_eq!(hits[1].command, "git status");
-        // 历史顺序反过来，候选顺序跟着变：靠的是新旧次序，不是名称字母序。
+        let hits = complete(&mixed, "git", "");
+        // 历史整行记着执行时的参数，换目录后可能已失效，不能抢 Tab 默认项。
+        assert_eq!(hits[0].kind, CompletionKind::Command);
+        assert_eq!(hits[0].command, "git status --short");
+        let history_hits: Vec<&str> = hits
+            .iter()
+            .filter(|hit| hit.kind == CompletionKind::History)
+            .map(|hit| hit.command.as_str())
+            .collect();
+        assert_eq!(history_hits, ["git commit -m '修复登录崩溃'", "git status"]);
+        // 历史组内保持新→旧顺序，不是名称字母序。
         let older_first = history(&["git status", "git commit -m '修复登录崩溃'"]);
         let hits = complete(&older_first, "git", "");
         assert_eq!(hits[0].command, "git status");
+        assert_eq!(hits[1].command, "git commit -m '修复登录崩溃'");
     }
 
     #[test]
@@ -663,19 +785,29 @@ mod tests {
     #[test]
     fn history_and_snippets_share_the_argument_slot() {
         let history = history(&["git commit -m 'fix login crash'", "git commit --amend"]);
-        let presets = sample();
+        let mut presets = vec![item("提交改动", "git commit -m '<说明>'", "")];
+        presets.extend(sample());
         let pool = [history.as_slice(), presets.as_slice()].concat();
-        // 刚敲完 `git commit `：最近用过的那条接在最前，补的是它剩下的部分。
+        // 刚敲完 `git commit `：片段在前，历史续写在后（Tab 不会误补旧参数）。
         let hits = complete(&pool, "", "git commit ");
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].kind, CompletionKind::History);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].kind, CompletionKind::Command);
+        let history_hits: Vec<&str> = hits
+            .iter()
+            .filter(|hit| hit.kind == CompletionKind::History)
+            .map(|hit| hit.command.as_str())
+            .collect();
         assert_eq!(
-            merged_command("git commit ", &hits[0].command),
+            history_hits,
+            ["git commit -m 'fix login crash'", "git commit --amend"]
+        );
+        assert_eq!(
+            merged_command("git commit ", history_hits[0]),
             "-m 'fix login crash'"
         );
         // 候选总数仍受 MAX_MATCHES 约束。
         let chatty: Vec<String> = (0..12).map(|n| format!("echo step {n}")).collect();
-        let loud = [history_items(&chatty, &[]).as_slice(), presets.as_slice()].concat();
+        let loud = [history_items(&chatty, &[]).as_slice(), sample().as_slice()].concat();
         assert_eq!(complete(&loud, "echo", "").len(), MAX_MATCHES);
     }
 
@@ -694,6 +826,119 @@ mod tests {
         assert_eq!(last_token("sudo apt "), "");
         assert_eq!(token_slot("sudo apt "), TokenSlot::Argument);
         assert_eq!(token_slot("cd /tmp && "), TokenSlot::Command);
+    }
+
+    #[test]
+    fn path_like_word_only_matches_plain_file_names() {
+        assert!(path_like_word("rumark-tui-linux-x86_64-latest.tar.gz"));
+        assert!(path_like_word("./rumark"));
+        assert!(path_like_word("ceshi/rceshi/"));
+        // 选项、占位符、变量、通配符、引号文本、URL 都不是简单文件名。
+        assert!(!path_like_word("-zxvf"));
+        assert!(!path_like_word("<包名>"));
+        assert!(!path_like_word("$HOME/file"));
+        assert!(!path_like_word("rumark*"));
+        assert!(!path_like_word("'fix login'"));
+        assert!(!path_like_word("https://github.com/a.tar.gz"));
+        assert!(!path_like_word(""));
+    }
+
+    #[test]
+    fn next_word_after_finds_the_argument_to_complete() {
+        let segment = vec!["tar", "-zxvf"];
+        assert_eq!(
+            next_word_after("tar -zxvf rumark-tui-linux-x86_64-v0.3.5.tar.gz", &segment),
+            Some("rumark-tui-linux-x86_64-v0.3.5.tar.gz")
+        );
+        assert_eq!(next_word_after("tar -zxvf", &segment), None);
+    }
+
+    #[test]
+    fn history_paths_are_filtered_against_the_current_directory() {
+        let pool = [
+            history(&[
+                "tar -zxvf rumark-tui-linux-x86_64-v0.3.5.tar.gz",
+                "tar -zxvf rumark-tui-linux-x86_64-latest.tar.gz",
+                "rm rumark-tui-linux-x86_64-v0.3.0.tar.gz",
+                "rm rumark*",
+                "git commit -m 'fix login crash'",
+            ]),
+            vec![item("解压", "tar -zxvf <包>", "")],
+        ]
+        .concat();
+        let hits = complete(&pool, "rumark-tui-", "tar -zxvf ");
+        let names: Vec<&str> = hits.iter().map(|hit| hit.command.as_str()).collect();
+        assert!(names.contains(&"tar -zxvf rumark-tui-linux-x86_64-latest.tar.gz"));
+        assert!(names.contains(&"tar -zxvf rumark-tui-linux-x86_64-v0.3.5.tar.gz"));
+
+        // 目录里只剩 v0.3.5：已删除的 latest 被剔除，真实存在的历史续写保留。
+        let present: std::collections::HashSet<String> =
+            ["rumark-tui-linux-x86_64-v0.3.5.tar.gz".to_string()]
+                .into_iter()
+                .collect();
+        let kept = filter_history_paths(hits.clone(), "tar -zxvf ", Some(&present));
+        let kept: Vec<&str> = kept.iter().map(|hit| hit.command.as_str()).collect();
+        assert_eq!(kept, ["tar -zxvf rumark-tui-linux-x86_64-v0.3.5.tar.gz"]);
+
+        // 没有目录快照时不拿旧历史抢 shell 的路径补全。
+        let none = filter_history_paths(hits, "tar -zxvf ", None);
+        assert!(none.is_empty());
+
+        // 通配符不是简单文件名，照旧保留；已删除的具体文件名被剔除。
+        let rm_hits = complete(&pool, "rumark", "rm ");
+        let rm_kept = filter_history_paths(rm_hits, "rm ", Some(&present));
+        assert_eq!(
+            rm_kept
+                .iter()
+                .map(|hit| hit.command.as_str())
+                .collect::<Vec<_>>(),
+            ["rm rumark*"]
+        );
+        // 片段里的路径模板不被目录快照否掉。
+        let snippet = vec![item("解压包", "tar -zxvf ./dist/app.tar.gz", "")];
+        assert_eq!(
+            filter_history_paths(snippet.clone(), "tar -zxvf ", None).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn path_items_list_real_entries_with_kind() {
+        let entries = vec![
+            ("ceshi".to_string(), true),
+            ("rumark-tui-linux-x86_64-v0.3.5.tar.gz".to_string(), false),
+            ("README.md".to_string(), false),
+        ];
+        let hits = path_items(&entries, "rumark-tui-");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "rumark-tui-linux-x86_64-v0.3.5.tar.gz");
+        assert_eq!(hits[0].kind, CompletionKind::Path);
+        assert_eq!(hits[0].note, "文件");
+        let dirs = path_items(&entries, "ces");
+        assert_eq!(dirs[0].command, "ceshi/");
+        assert_eq!(dirs[0].note, "目录");
+    }
+
+    #[test]
+    fn tab_default_skips_history_lines_but_explicit_selection_can_use_them() {
+        let presets = vec![item("列目录", "dir", "查看目录")];
+        let pool = [&history(&["dir snap", "sudo dir"])[..], presets.as_slice()].concat();
+        let hits = complete(&pool, "dir", "");
+        // 历史整行的名称前缀分更高，但排在安全候选之后，Tab 不会补出 `dir snap`。
+        assert_eq!(hits[0].kind, CompletionKind::Command);
+        assert_eq!(default_completion_slot(&hits, None), Some(0));
+        // 方向键明确选中历史项后仍可复用。
+        let history_slot = hits
+            .iter()
+            .position(|hit| hit.kind == CompletionKind::History)
+            .unwrap();
+        assert_eq!(
+            default_completion_slot(&hits, Some(history_slot)),
+            Some(history_slot)
+        );
+        // 全是历史时 Tab 不采用，交回 shell 自己的补全。
+        let only_history = history(&["dir snap"]);
+        assert_eq!(default_completion_slot(&only_history, None), None);
     }
 
     #[test]
